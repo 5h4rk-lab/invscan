@@ -209,8 +209,11 @@ def supplies():
 
 
 @app.get("/api/printing")
-def printing():
-    return {"templates": {"location": [], "stockitem": [], "part": []}, "printers": []}
+def printing(model: str | None = None, ids: str | None = None):
+    t = {m: [{"id": i, "name": f"invscan {n} Label (62x30)", "size": "62x30 mm"}] + ([{"id": i + 1, "name": f"invscan Tape {n} (24mm)", "size": "75x16 mm"}] if m != "stocklocation" else [])
+         for i, m, n in ((1, "stocklocation", "Place"), (3, "stockitem", "Stock"), (5, "part", "Part"))}
+    return {"templates": t, "printers": [{"id": "m1", "name": "Brother QL-720NW", "ok": True, "error": ""},
+                                         *([{"id": "tape", "name": "Tape printer (24 mm)", "ok": True, "error": ""}] if model in ("part", "stockitem") and (ids or "").startswith("5") else [])]}
 
 
 # ---------- builds and the order list (sample data) ----------

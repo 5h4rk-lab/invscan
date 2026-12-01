@@ -1,7 +1,43 @@
 """Label printing through InvenTree's label API: a machine (e.g. Brother QL) if usable, else a PDF."""
+import os
 import time
 
 MODELS = ("stocklocation", "part", "stockitem")
+TAPE = "tape"  # the pseudo printer served by agent/tape_agent.py, which prints PDFs made from "invscan Tape ..." designs
+
+
+def is_tape(template: dict) -> bool:
+    return template["name"].lower().startswith("invscan tape")
+
+
+EQUIPMENT_CATEGORY = os.environ.get("EQUIPMENT_CATEGORY", "Equipment")
+
+
+def equipment_category(inv) -> int | None:
+    for c in inv.list("part/category/", search=EQUIPMENT_CATEGORY, limit=50):
+        if c["name"].strip().lower() == EQUIPMENT_CATEGORY.lower():
+            return c["pk"]
+    return None
+
+
+def tape_allowed(inv, model: str, ids: list[int]) -> bool:
+    """The tape is expensive, so it is for equipment only: parts in the Equipment category (sub-categories included) and
+    their stock. Never for ordinary parts, and not for places."""
+    cat = equipment_category(inv)
+    if cat is None or model not in ("part", "stockitem") or not ids:
+        return False
+    if model == "part":
+        ok = {p["pk"] for p in inv.list("part/", category=cat, cascade="true", limit=1000)}
+    else:
+        ok = {s["pk"] for s in inv.list("stock/", category=cat, limit=1000)}
+    return set(ids) <= ok
+
+
+def with_tape_printer(machines: list[dict], templates: dict, allowed: bool = True) -> list[dict]:
+    """The machines, plus the tape printer when InvenTree has designs for it and these items may use it."""
+    if not allowed or not any(is_tape(t) for ts in templates.values() for t in ts):
+        return machines
+    return machines + [{"id": TAPE, "name": "Tape printer (24 mm)", "ok": True, "error": ""}]
 
 
 def templates_by_model(inv) -> dict[str, list[dict]]:
@@ -26,7 +62,16 @@ def printers(inv) -> list[dict]:
 
 def plan_print(model: str, templates: dict, machines: list[dict], machine: str | None, template: int | None) -> dict:
     """Decide template + output. Uses a printer when it is healthy, otherwise falls back to a PDF."""
-    avail = templates.get(model, [])
+    every = templates.get(model, [])
+    if machine == TAPE:
+        avail = [t for t in every if is_tape(t)]
+        if not any(t["id"] == template for t in avail):
+            template = avail[0]["id"] if avail else None
+        return {"plugin": "inventreelabel", "machine": None, "template": template, "fallback": "", "tape": True}
+    # a tape design never goes anywhere else: even as a "PDF" it would be picked up and printed on tape
+    if any(t["id"] == template and is_tape(t) for t in every):
+        template = None
+    avail = [t for t in every if not is_tape(t)]
     if template is None and avail:
         # our own design shows the whole place (room, cabinet, drawer); else a QR + text label is handy on bins
         pref = ([t for t in avail if t["name"].lower().startswith("invscan")]
@@ -52,6 +97,8 @@ def run_print(inv, model: str, ids: list[int], plan: dict, timeout: float = 25.0
         if j.get("errors"):
             return {"ok": False, "mode": "printer" if plan["machine"] else "pdf", "message": str(j["errors"])}
         if j.get("complete"):
+            if plan.get("tape"):
+                return {"ok": True, "mode": "printer", "message": "Sent to the tape printer. No label? Check that its Editor Lite light is off."}
             if plan["machine"]:
                 return {"ok": True, "mode": "printer", "message": "Sent to the printer."}
             return {"ok": True, "mode": "pdf", "url": j.get("output"), "message": plan["fallback"] or "PDF ready."}

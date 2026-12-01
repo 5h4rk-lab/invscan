@@ -26,7 +26,7 @@ from .orders import OrderError, add_items, export_file, list_lines, mark_ordered
 from .organise import organise
 from .parser import ScanError, parse_scan
 from .supplies import KINDS, add_power_supply, models as supply_models
-from .printing import MODELS, plan_print, printers, run_print, templates_by_model
+from .printing import MODELS, plan_print, printers, run_print, tape_allowed, templates_by_model, with_tape_printer
 
 ROOT = Path(__file__).resolve().parent.parent
 PUBLIC = ROOT / "public"
@@ -596,14 +596,19 @@ def part_edit(pk: int, body: PartEditIn):
 
 
 @app.get("/api/printing", dependencies=[Depends(auth)])
-def printing_info():
-    return {"templates": templates_by_model(inv()), "printers": printers(inv())}
+def printing_info(model: str | None = None, ids: str | None = None):
+    templates = templates_by_model(inv())
+    wanted = [int(i) for i in (ids or "").split(",") if i.strip().isdigit()]
+    allowed = bool(model and wanted) and tape_allowed(inv(), model, wanted)   # asked without items: no tape
+    return {"templates": templates, "printers": with_tape_printer(printers(inv()), templates, allowed)}
 
 
 @app.post("/api/print", dependencies=[Depends(auth)])
 def print_labels(body: PrintIn):
     if body.model not in MODELS or not body.ids:
         raise HTTPException(422, "nothing to print")
+    if body.machine == "tape" and not tape_allowed(inv(), body.model, body.ids):
+        raise HTTPException(403, "The tape printer is for equipment only (parts in the Equipment category). Use the other printer for parts.")
     plan = plan_print(body.model, templates_by_model(inv()), printers(inv()), body.machine, body.template)
     if plan["template"] is None:
         raise HTTPException(422, f"no enabled label template for {body.model} in InvenTree")

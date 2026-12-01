@@ -1,0 +1,19 @@
+[Unit]
+Description=invscan tape label agent (prints InvenTree labels on the PT-P750W)
+Wants=network-online.target
+After=network-online.target cups.service
+
+[Service]
+ExecStart=/usr/bin/python3 -u /opt/invscan-print/tape_agent.py
+# INVENTREE_URL and INVENTREE_TOKEN; readable by root only, systemd hands them to the service
+EnvironmentFile=/etc/invscan-print/env
+DynamicUser=yes
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

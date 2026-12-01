@@ -151,6 +151,35 @@ Your InvenTree must be reachable from the internet for this to work.
    most reliable path: tap the code to focus, then shoot.
 3. **Find**: search; tap a result for the full item page.
 
+## Tape labels (Brother PT-P750W)
+
+A USB label printer on some other computer is not something the InvenTree server can reach, so a small agent on that
+computer fetches the labels instead. Print with an **invscan Tape** design (in the app choose **Send to: Tape printer**;
+InvenTree's own Print button works too) and `agent/tape_agent.py` prints the finished PDF through CUPS within a few
+seconds. It only makes outgoing connections, and it never prints jobs made while it was not running.
+
+Setup, once, on the machine with the printer (Debian):
+
+1. Turn the printer's **Editor Lite** button off (green light out). While it is on, the printer is only a USB drive.
+2. `sudo apt install printer-driver-ptouch ghostscript`, then add the queue (there is no P750W profile; the P700 one
+   works). Get the device address from `sudo lpinfo -v`:
+   `sudo lpadmin -p PT_P750W -E -v "usb://Brother/PT-P750W?serial=..." -m ptouch:0/ppd/ptouch-driver/Brother-PT-P700-ptouch-pt.ppd`
+3. From this repository: `python scripts/install_labels.py Tape` (the designs), then `agent/install.sh <ssh-host> .env`.
+   The last command copies `INVENTREE_URL` and `INVENTREE_TOKEN` to `/etc/invscan-print/env`, readable by root only.
+   The InvenTree user needs to be staff to see labels printed by other people.
+
+The printer feeds about 24 mm of blank tape before every print (the cutter sits that far past the print head), so
+labels printed together are cheaper: a job of several labels shares one blank lead. On a place page, **Print many labels**
+prints every item in it, or every place inside it, in one go (30 labels per job).
+
+The tape is expensive, so it is **for equipment only**: parts in the InvenTree category named Equipment (set
+`EQUIPMENT_CATEGORY` to use another name) and their stock. The app offers the tape printer only for those and refuses
+the request otherwise, and `install_labels.py` limits the tape designs to that category in InvenTree itself, so its own
+Print button does not offer them for anything else. No tape design for places.
+
+24 mm tape only, 16 mm printable. The offset in `tape_agent.py` was measured on this printer and driver; other tape widths
+are not set up. Logs: `journalctl -u invscan-tape`.
+
 ## Printing labels
 
 invscan uses InvenTree's label printing API, so whatever printer works in InvenTree works here.

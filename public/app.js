@@ -181,30 +181,46 @@ $("#dmgBtn").onclick = () => damagedSheet();
 /* ---------- printing ---------- */
 async function printSheet(model, ids, title) {
   let info;
-  try { info = await api("/api/printing"); } catch (e) { toast(e.message); return; }
+  try { info = await api(`/api/printing?model=${model}&ids=${ids.join(",")}`); } catch (e) { toast(e.message); return; }
   const tpls = info.templates[model] || [], saved = JSON.parse(localStorage.printPrefs || "{}");
   if (!tpls.length) { toast("InvenTree has no enabled label template for this. Add one in InvenTree."); return; }
   const up = info.printers.filter(p => p.ok), down = info.printers.filter(p => !p.ok);
   const outDefault = up.find(p => p.id === saved.machine)?.id || up[0]?.id || "pdf";
-  const tplDefault = tpls.find(x => x.id === saved[model])?.id || (tpls.find(x => /^invscan/i.test(x.name)) || tpls.find(x => x.name.includes("QR + Text")) || tpls[0]).id;
+  // tape designs only go to the tape printer, and it only takes those
+  const isTape = x => /^invscan tape/i.test(x.name);
+  const fits = out => tpls.filter(x => isTape(x) === (out === "tape"));
+  const options = out => {
+    const list = fits(out), key = out === "tape" ? model + "Tape" : model;
+    const pick = list.find(x => x.id === saved[key]) || list.find(x => /^invscan/i.test(x.name)) || list.find(x => x.name.includes("QR + Text")) || list[0];
+    return list.map(x => `<option value="${x.id}" ${x === pick ? "selected" : ""}>${esc(/\d+x\d+|\d+ ?mm/.test(x.name) ? x.name : x.name + " (" + x.size + ")")}</option>`).join("");
+  };
   const kind = { stocklocation: "bin label", stockitem: "item label", part: "part label" }[model] || "label";
-  openSheet(`<h3>Print ${kind}</h3><p class="muted sm">${esc(title)}</p>
-    <label>Label<select class="field" name="template">${tpls.map(x => `<option value="${x.id}" ${x.id === tplDefault ? "selected" : ""}>${esc(/\d+x\d+/.test(x.name) ? x.name : x.name + " (" + x.size + ")")}</option>`).join("")}</select></label>
+  const heading = ids.length > 1 ? `${ids.length} ${kind}s` : kind;
+  openSheet(`<h3>Print ${heading}</h3><p class="muted sm">${esc(title)}</p>
     <label>Send to<select class="field" name="out">${up.map(p => `<option value="${esc(p.id)}" ${p.id === outDefault ? "selected" : ""}>${esc(p.name)}</option>`).join("")}<option value="pdf" ${outDefault === "pdf" ? "selected" : ""}>PDF to open or AirPrint</option></select></label>
+    <label>Label<select class="field" name="template">${options(outDefault)}</select></label>
+    ${tpls.some(isTape) && !up.some(p => p.id === "tape") ? '<p class="muted sm">The tape printer is for equipment only.</p>' : ""}
     ${down.length ? `<div class="note">${down.map(p => `${esc(p.name)} is not available in InvenTree: ${esc(p.error || "inactive")}.`).join("<br>")}</div>` : ""}
     <button class="btn primary" type="submit">Print</button>`,
     async f => {
       const out = f.get("out"), template = +f.get("template");
-      localStorage.printPrefs = JSON.stringify({ ...saved, [model]: template, machine: out === "pdf" ? saved.machine : out });
-      toast("Preparing label...");
+      localStorage.printPrefs = JSON.stringify({ ...saved, [out === "tape" ? model + "Tape" : model]: template, machine: out === "pdf" ? saved.machine : out });
+      toast(ids.length > 1 ? `Preparing ${ids.length} labels...` : "Preparing label...");
+      // the tape printer takes up to 30 labels per job; a job shares one blank lead, so batches of 30 waste the least
+      const batches = out === "tape" ? Array.from({ length: Math.ceil(ids.length / 30) }, (_, i) => ids.slice(i * 30, i * 30 + 30)) : [ids];
       try {
-        const r = await api("/api/print", { model, ids, template, machine: out === "pdf" ? null : out });
-        if (!r.ok) { openSheet(`<h3>Could not print</h3><p class="sm">${esc(r.message)}</p>`, null, null, "Close"); return; }
-        if (r.mode === "printer") toast(r.message);
-        else openSheet(`<h3>Label ready</h3>${r.message && r.message !== "PDF ready." ? `<p class="note">${esc(r.message)}</p>` : ""}
-          <a class="btn primary" href="${esc(r.url)}" target="_blank" rel="noopener">Open label PDF</a>`, null, null, "Close");
+        let last = null;
+        for (const [i, batch] of batches.entries()) {
+          last = await api("/api/print", { model, ids: batch, template, machine: out === "pdf" ? null : out });
+          if (!last.ok) { openSheet(`<h3>Could not print</h3><p class="sm">${i ? `${i * 30} of ${ids.length} labels were sent. ` : ""}${esc(last.message)}</p>`, null, null, "Close"); return; }
+        }
+        if (last.mode === "printer") toast(batches.length > 1 ? `${ids.length} labels sent in ${batches.length} batches.` : last.message);
+        else openSheet(`<h3>Label ready</h3>${last.message && last.message !== "PDF ready." ? `<p class="note">${esc(last.message)}</p>` : ""}
+          <a class="btn primary" href="${esc(last.url)}" target="_blank" rel="noopener">Open label PDF</a>`, null, null, "Close");
       } catch (e) { toast(e.message); }
     });
+  const out = $("#sheet [name=out]"), tpl = $("#sheet [name=template]");
+  out.onchange = () => { tpl.innerHTML = options(out.value); };
 }
 
 /* ---------- bin ---------- */
@@ -986,7 +1002,7 @@ async function loadLoc(id) {
       <div class="crumbs">${crumbs}</div><h1 class="locname">${esc(d.name)}</h1>
       <div class="facts"><div><small>Parts here</small><b>${n}</b></div><div><small>Stock lines</small><b>${d.lines}</b></div><div><small>Places inside</small><b>${d.children.length}</b></div></div>
       <div class="actions2"><button class="btn primary" id="useBin">Put bags here</button><button class="btn" id="printLoc">Print label</button></div>
-      <div class="linkrow"><button class="btn quiet sm" id="addIn">Add a place inside</button>${!d.ancestors.length && !isRoom(d.name) ? '<button class="btn quiet sm" id="mvRoom">Move into a room</button>' : ""}</div>
+      <div class="linkrow"><button class="btn quiet sm" id="addIn">Add a place inside</button>${d.children.length || d.lines ? '<button class="btn quiet sm" id="printMany">Print many labels</button>' : ""}${!d.ancestors.length && !isRoom(d.name) ? '<button class="btn quiet sm" id="mvRoom">Move into a room</button>' : ""}</div>
       ${d.children.length ? `<h2>Inside <small>${d.children.length}</small></h2><div class="tiles">${d.children.map(c => `<a class="ctile" href="#loc/${c.id}"><span class="stack"><i class="glyph">${esc(c.name.slice(0, 1))}</i></span><span class="n">${esc(c.items)}</span><b>${esc(c.name)}</b><small>${c.items ? `${esc(c.items)} stock ${c.items === 1 ? "line" : "lines"}` : "Empty"}</small></a>`).join("")}</div>` : ""}
       <h2>Parts here <small>${n}</small></h2>
       ${n ? `<div class="list">${d.parts.map(p => `<a class="row frow" href="#part/${p.part_id}" data-peek="${p.part_id}">${img(p.thumbnail, p.name)}<div class="body"><div class="name">${esc(p.name)}</div>${p.description ? `<div class="desc">${esc(p.description)}</div>` : ""}
@@ -997,8 +1013,20 @@ async function loadLoc(id) {
     $("#useBin").onclick = () => { setBin({ id: d.id, path: d.path }); location.hash = "#scan"; toast("Putting bags in " + d.name); };
     $("#printLoc").onclick = () => printSheet("stocklocation", [d.id], d.path);
     $("#addIn").onclick = () => addInsideSheet(d);
+    const many = $("#printMany"); if (many) many.onclick = () => printManySheet(d);
     const mv = $("#mvRoom"); if (mv) mv.onclick = () => moveToRoomSheet(d.id, d.name, () => loadLoc(d.id));
   } catch (e) { box.innerHTML = `<button class="back" id="back">Back</button><div class="card">Could not load this place: ${esc(e.message)}</div>`; $("#back").onclick = goBack; }
+}
+
+/* print the labels for everything in a place in one go: one batch uses less tape than the same labels one by one */
+function printManySheet(d) {
+  const stock = [...new Set(d.parts.flatMap(p => p.lines.map(l => l.stock_id)))], places = d.children.map(c => c.id);
+  const opts = [stock.length && ["items", `Every item here and below (${stock.length})`], places.length && ["places", `Each place inside (${places.length})`]].filter(Boolean);
+  openSheet(`<h3>Print many labels</h3><p class="muted sm">${esc(d.path)}</p>
+    <label>Which labels<select class="field" name="what">${opts.map(([v, t]) => `<option value="${v}">${esc(t)}</option>`).join("")}</select></label>
+    <p class="muted sm">Labels printed together on the tape printer share one blank lead, so they waste less tape than printing one at a time. You cut them apart yourself if they come out as one strip.</p>
+    <button class="btn primary" type="submit">Choose printer</button>`,
+    f => { const items = f.get("what") === "items"; setTimeout(() => printSheet(items ? "stockitem" : "stocklocation", items ? stock : places, `${items ? "Items in" : "Places inside"} ${d.path}`), 80); });
 }
 
 /* ---------- builds: upload a BOM, see whether the parts on hand are enough, order what is missing ---------- */

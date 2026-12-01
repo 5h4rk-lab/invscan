@@ -1,0 +1,23 @@
+{% extends "label/label_base.html" %}
+{% load l10n i18n barcode %}
+{# invscan tape label for a part: QR (opens the part when scanned), name, description. #}
+
+{% block style %}
+/* 75 x 16 mm: the 16 mm is what 24 mm tape can print. QR on the left, text in the middle, the marks on the right. */
+body { font-family: Arial, Helvetica, sans-serif; color: #000; }
+.qr { position: absolute; left: 0.4mm; top: 0.4mm; width: 15.2mm; height: 15.2mm; }
+.text { position: absolute; left: 17.4mm; top: 0; width: 38mm; height: 16mm; overflow: hidden; }
+.mark { position: absolute; right: 0.4mm; top: 1mm; height: 14mm; max-width: 12mm; }
+.mark.owner { right: 13mm; top: auto; bottom: 0.4mm; height: 6mm; max-width: 6.2mm; }
+.name { font-size: 12pt; font-weight: 800; line-height: 1.08; max-height: 2.16em; overflow: hidden; overflow-wrap: anywhere; padding-top: 0.5mm; }
+.desc { font-size: 6.5pt; line-height: 1.15; max-height: 2.3em; overflow: hidden; margin-top: 0.5mm; }
+{% endblock style %}
+
+{% block content %}
+<img class='qr' alt="{% trans 'QR code' %}" src='{% qrcode qr_data %}'>
+<div class='text'>
+    <div class='name'>{{ part.name }}</div>
+    {% if part.description %}<div class='desc'>{{ part.description }}</div>{% endif %}
+</div>
+__MARK__
+{% endblock content %}

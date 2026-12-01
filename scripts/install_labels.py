@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Upload invscan's label designs to InvenTree (safe to re-run: existing ones are updated).
 
-    INVENTREE_URL=... INVENTREE_TOKEN=... python scripts/install_labels.py
+    INVENTREE_URL=... INVENTREE_TOKEN=... python scripts/install_labels.py          # all designs
+    ... python scripts/install_labels.py Tape                                       # only names containing "Tape"
 """
 import os
 import sys
@@ -27,6 +28,12 @@ DESIGNS = [
      "QR that opens the item, part name, description, quantity and place. For 62 mm tape.", "item.owner"),
     ("invscan_part_label.html", "invscan Part Label (62x30)", "part", 62, 30,
      "QR that opens the part, name, description and part number. For 62 mm tape.", "part.responsible"),
+    # 24 mm tape printer (agent/tape_agent.py prints anything made from an "invscan Tape ..." design). 16 mm is its printable
+    # width. The tape is expensive: these designs are limited to the Equipment category (see equipment_filter), not parts or places.
+    ("invscan_tape_stock.html", "invscan Tape Stock (24mm)", "stockitem", 75, 16,
+     "Stock item on 24 mm tape: QR, part name, description and place. No quantity (it changes).", "item.owner"),
+    ("invscan_tape_part.html", "invscan Tape Part (24mm)", "part", 75, 16,
+     "Part on 24 mm tape: QR, name and description.", "part.responsible"),
 ]
 
 
@@ -51,10 +58,21 @@ def mark_block(owner_expr: str | None) -> str:
     return out + ("{% endif %}" if branches else "")
 
 
+def equipment_filter(prefix: str) -> str:
+    """InvenTree template filter limiting a tape design to the Equipment category ('' if there is none: the app still checks)."""
+    r = requests.get(f"{URL}/api/part/category/?search=Equipment&limit=50", headers=HEAD, timeout=30).json()
+    pk = next((c["pk"] for c in r.get("results", r) if c["name"].strip().lower() == "equipment"), None)
+    return f"{prefix}category={pk}" if pk else ""
+
+
 def main() -> int:
     existing = {t["name"]: t["pk"] for t in requests.get(f"{URL}/api/label/template/?limit=500", headers=HEAD, timeout=30).json().get("results", [])}
+    only = sys.argv[1].lower() if len(sys.argv) > 1 else ""
     for fname, name, model, w, h, desc, owner_expr in DESIGNS:
-        data = {"name": name, "description": desc, "model_type": model, "width": w, "height": h, "enabled": "true", "filters": ""}
+        if only not in name.lower():
+            continue
+        filters = equipment_filter("part__" if model == "stockitem" else "") if "Tape" in name else ""
+        data = {"name": name, "description": desc, "model_type": model, "width": w, "height": h, "enabled": "true", "filters": filters}
         body = (HERE / fname).read_text().replace("__MARK__", mark_block(owner_expr)).replace("__APP_URL__", APP_URL)
         files = {"template": (fname, body.encode(), "text/html")}
         if name in existing:
