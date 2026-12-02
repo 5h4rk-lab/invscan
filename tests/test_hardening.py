@@ -203,14 +203,14 @@ def test_bom_upload_runs_in_the_threadpool_and_still_works(app, monkeypatch):
 
 def test_a_slow_upload_does_not_freeze_other_requests(app, monkeypatch):
     c, _ = app
-    monkeypatch.setattr(server, "parse_bom", lambda data, name: time.sleep(0.6) or {"lines": []})
+    monkeypatch.setattr(server, "parse_bom", lambda data, name: time.sleep(1.5) or {"lines": []})
     monkeypatch.setattr(server, "match_lines", lambda inv, lines: lines)
     t = threading.Thread(target=lambda: c.post("/api/builds/parse", content=b"x", headers={"content-type": "application/octet-stream"}))
     t.start()
     time.sleep(0.1)
     t0 = time.time()
     assert c.get("/api/health").status_code == 200
-    assert time.time() - t0 < 0.4
+    assert time.time() - t0 < 1.0     # a blocked event loop would make this wait the full 1.5 s
     t.join()
 
 
