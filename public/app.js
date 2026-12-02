@@ -40,7 +40,7 @@ function showFail(box, e, retry, what = "") {
   box.innerHTML = `<div class="card errcard" role="alert"><b>${esc(e.net || !what ? e.message : what + ": " + e.message)}</b><div class="acts"><button class="btn sm" type="button" data-retry>Retry</button></div></div>`;
   box.querySelector("[data-retry]").onclick = () => retry();
 }
-const img = (u, n) => u ? `<img class="thumb" src="${esc(u)}" alt="" loading="lazy">` : `<div class="thumb empty">${esc((n || "?").slice(0, 3))}</div>`;
+const img = (u, n) => u && !/blank_image/.test(u) ? `<img class="thumb" src="${esc(u)}" alt="" loading="lazy">` : `<div class="thumb empty">${esc((n || "?").slice(0, 3))}</div>`;
 const tag = (path, unplaced, id) => `<${id ? `a href="#loc/${id}"` : "span"} class="tag${unplaced ? " warn" : ""}${id ? " link" : ""}" title="${esc(path)}">${esc(path).split("/").map(s => s.replace(/ /g, "&nbsp;")).join("/&#8203;")}</${id ? "a" : "span"}>`;  // lines break only after a slash
 const safeUrl = u => /^https?:\/\//i.test(u || "") ? u : "";
 const plink = (id, html, cls = "") => `<a class="${cls}" href="#part/${id}"${/thumb-link/.test(cls) ? ' tabindex="-1" aria-hidden="true"' : ""}>${html}</a>`;  // the picture link repeats the name link: keep it out of the tab order
