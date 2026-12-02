@@ -1,4 +1,5 @@
 import hmac
+import html
 import io
 import os
 import re
@@ -120,6 +121,9 @@ class PartEditIn(BaseModel):
     name: str | None = None
     description: str | None = None
     category: int | None = None
+
+
+MAX_LABELS, MAX_TAPE_LABELS = 200, 30
 
 
 class PrintIn(BaseModel):
@@ -605,8 +609,12 @@ def printing_info(model: str | None = None, ids: str | None = None):
 
 @app.post("/api/print", dependencies=[Depends(auth)])
 def print_labels(body: PrintIn):
+    body.ids = list(dict.fromkeys(body.ids))                       # a repeated id must not print twice
     if body.model not in MODELS or not body.ids:
         raise HTTPException(422, "nothing to print")
+    if len(body.ids) > MAX_LABELS or (body.machine == "tape" and len(body.ids) > MAX_TAPE_LABELS):
+        raise HTTPException(422, f"too many labels at once: up to {MAX_TAPE_LABELS if body.machine == 'tape' else MAX_LABELS}"
+                                 f"{' on the tape printer' if body.machine == 'tape' else ''}")
     if body.machine == "tape" and not tape_allowed(inv(), body.model, body.ids):
         raise HTTPException(403, "The tape printer is for equipment only (parts in the Equipment category). Use the other printer for parts.")
     plan = plan_print(body.model, templates_by_model(inv()), printers(inv()), body.machine, body.template)
@@ -621,18 +629,26 @@ def print_labels(body: PrintIn):
 @app.get("/labels", response_class=HTMLResponse, dependencies=[Depends(auth)])
 def labels(ids: str):
     cells = []
-    for pk in [int(i) for i in ids.split(",") if i.strip().isdigit()]:
+    for pk in [int(i) for i in ids.split(",") if i.strip().isdigit()][:100]:
         l = inv().get(f"stock/location/{pk}/")
         buf = io.BytesIO()
         segno.make(f"{LABEL_PREFIX}{pk}", error="m").save(buf, kind="svg", scale=4, border=1)
-        cells.append(f"<div class=c>{buf.getvalue().decode()}<b>{l['pathstring']}</b></div>")
+        cells.append(f"<div class=c>{buf.getvalue().decode()}<b>{html.escape(l['pathstring'])}</b></div>")
     return ("<!doctype html><style>body{font:14px sans-serif}.c{display:inline-block;width:5cm;margin:4px;padding:6px;"
             "border:1px dashed #999;text-align:center;page-break-inside:avoid}.c svg{width:3.5cm;height:3.5cm}</style>"
             + "".join(cells))
 
 
+# pictures and label PDFs only, and no ".." anywhere: the proxy uses the server's InvenTree token, so a path that climbs out
+# of /media (e.g. ../api/user/me/) would hand every InvenTree page to whoever has the PIN
+MEDIA_OK = re.compile(r"^(?!.*(?:^|/)\.\.(?:/|$))\w[\w.\- ()]*(?:/\w[\w.\- ()]*)*\.(?:jpe?g|png|webp|gif|pdf)$", re.I)
+
+
 @app.get("/media/{path:path}", dependencies=[Depends(auth)])
 def media(path: str):
     """InvenTree serves images at /media; proxy them so the phone page needn't reach InvenTree directly."""
+    if not MEDIA_OK.match(path):
+        raise HTTPException(404, "not found")
     r = inv().s.get(f"{inv().url}/media/{path}", timeout=20)
-    return Response(r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))
+    return Response(r.content, status_code=r.status_code, media_type=r.headers.get("content-type"),
+                    headers={"X-Content-Type-Options": "nosniff"})
