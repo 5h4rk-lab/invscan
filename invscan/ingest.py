@@ -1,4 +1,6 @@
 """Turn a parsed DigiKey or Mouser scan into InvenTree stock in a given location."""
+import threading
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -11,6 +13,7 @@ from .params import mark_scanned
 from .parser import DK_PN, Scan
 
 UNSORTED = "Unsorted"
+MAX_QTY = 1_000_000  # one stock line never holds more than this; a bigger number is a misread label or a typo
 
 
 @dataclass
@@ -23,11 +26,19 @@ class Result:
     others: list = field(default_factory=list)  # the same part already in stock elsewhere
 
 
+def legacy_batch_key(scan: Scan) -> str:
+    """The key old-style DigiKey labels were stored under before the part id joined it (sales order + load id only)."""
+    if scan.vendor in ("nxp", "mouser") or not (scan.sales_order and scan.load_id):
+        return ""
+    return f"DK-{scan.sales_order}-{scan.load_id}"
+
+
 def batch_key(scan: Scan) -> str:
     """One bag = one purchase line. Used to refuse double scans; empty when the label cannot tell bags apart.
 
-    DigiKey: (sales order, load id). Newer labels print a placeholder load id (all 9s) shared by every bag in the
-    order, so the DigiKey part/MID id (12Z) is added to keep bags of different parts apart.
+    DigiKey: (sales order, load id, part). The part (12Z, else the part number) is always part of the key: newer labels
+    print a placeholder load id (all 9s) shared by every bag in the order, and an old label's load id may be shared by
+    several lines in one box, so a different part in the same box must not be refused as a repeat.
     Mouser: (invoice, line item, PO). NXP: the bag's own id (33T)."""
     if scan.vendor == "nxp":
         return f"NXP-{scan.puid}" if scan.puid else ""
@@ -35,10 +46,27 @@ def batch_key(scan: Scan) -> str:
         return f"MO-{scan.invoice}-{scan.line_item}-{scan.po}" if scan.invoice and scan.line_item else ""
     if not (scan.sales_order and scan.load_id):
         return ""
-    key = f"DK-{scan.sales_order}-{scan.load_id}"
-    if set(scan.load_id) == {"9"}:
-        key += f"-{scan.digikey_part_id or scan.mpn}"
-    return key
+    return f"{legacy_batch_key(scan)}-{scan.digikey_part_id or scan.mpn}"
+
+
+_key_locks: dict[str, list] = {}  # key -> [lock, number of scans using it]
+_key_mutex = threading.Lock()
+
+
+@contextmanager
+def _one_at_a_time(key: str):
+    """Two scans of the same bag at the same moment (a double tap, two phones) must not both pass the duplicate check."""
+    with _key_mutex:
+        entry = _key_locks.setdefault(key, [threading.Lock(), 0])
+        entry[1] += 1
+    try:
+        with entry[0]:
+            yield
+    finally:
+        with _key_mutex:
+            entry[1] -= 1
+            if not entry[1]:
+                _key_locks.pop(key, None)
 
 
 def elsewhere(inv, part_id: int, exclude: int | None = None) -> list[dict]:
@@ -94,12 +122,19 @@ def unsorted_category(inv) -> int:
 
 def ingest(inv, scan: Scan, location_id: int | None, qty: int | None = None, dk=None, note: str | None = None,
            description: str | None = None, mouser=None, category: int | None = None, manual: bool = False) -> Result:
+    key = batch_key(scan)
+    with _one_at_a_time(key) if key else nullcontext():
+        return _ingest(inv, scan, key, location_id, qty, dk, note, description, mouser, category, manual)
+
+
+def _ingest(inv, scan: Scan, key: str, location_id, qty, dk, note, description, mouser, category, manual) -> Result:
     if not location_id and not (note or "").strip():
         return Result("error", message="no bin and no note: say where it went")
-    qty = qty if qty is not None else scan.qty
+    qty = scan.qty or qty  # the label's own quantity wins; a typed one is only for labels that have none
     if not qty:
-        return Result("error", message="no quantity in scan; supply qty")
-    key = batch_key(scan)
+        return Result("error", message="This label has no quantity. Type the quantity and scan it again.")
+    if qty < 0 or qty > MAX_QTY:
+        return Result("error", message=f"A quantity of {qty:,} is not believable (the limit is {MAX_QTY:,}). Check the label or type the number.")
     if key:
         dup = inv.list("stock/", batch=key)
         if dup:
@@ -154,6 +189,14 @@ def ingest(inv, scan: Scan, location_id: int | None, qty: int | None = None, dk=
 
     if not location_id:  # no bin label available: park it as 'Unplaced' with the note saying where
         location_id = ensure_path(inv, "Unplaced")
+
+    if key:  # look again just before writing: a slow part lookup may have let another scan of this bag in first
+        dup = inv.list("stock/", batch=key)
+        old = legacy_batch_key(scan)  # stock added before the part id joined the key: a repeat only if it is this part
+        if not dup and old and old != key and not new_part:
+            dup = [d for d in inv.list("stock/", batch=old) if d.get("part") == part_id]
+        if dup:
+            return Result("duplicate", dup[0]["part"], dup[0]["pk"], message=f"already scanned as stock #{dup[0]['pk']}")
 
     body = dict(
         part=part_id, quantity=qty, location=location_id,

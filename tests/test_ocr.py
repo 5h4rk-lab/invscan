@@ -166,3 +166,20 @@ def test_old_label_finds_the_resistor_and_keeps_the_packaging_printed_on_it():
 def test_digikey_header_text_is_not_a_part_number():
     e = extract("29-OCT-2014 13:06 DIGI-KEY 800 344-4539\nWWW.DIGIKEY.COM\nDIGI-KEY899\n")
     assert e.generic == [] and e.queries == []
+
+
+def test_quantity_with_thousands_separator():
+    assert extract("QTY: 1,000").qty == 1000
+    assert extract("QUANTITY 12,500 PCS").qty == 12500
+    assert extract("QTY: 10, LOT AB123").qty == 10                 # a comma after the number is punctuation
+    assert extract("QTY 3000").qty == 3000
+    assert extract("QTY: 99,999,999").qty is None                   # beyond the 1,000,000 limit: not believable
+
+
+def test_pathological_ocr_text_is_fast():
+    import time
+    t = time.time()
+    extract(" " * 20_000)
+    extract("A-" * 10_000)
+    extract("A" + "-" * 20_000)
+    assert time.time() - t < 1.0

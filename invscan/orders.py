@@ -2,6 +2,7 @@
 exported as a sheet DigiKey's "Upload a List" takes."""
 import csv
 import io
+import math
 
 from .enrich import add_supplier_part
 
@@ -11,6 +12,11 @@ PENDING, PLACED = 10, 20  # InvenTree purchase order states
 
 class OrderError(ValueError):
     """The part cannot go on the list (no DigiKey number found); the message is safe to show."""
+
+
+def safe_cell(v):
+    """A text that starts like a formula (= + - @ tab CR) is shown as text, never run, when the sheet is opened in Excel."""
+    return "'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
 
 
 def digikey_id(inv) -> int:
@@ -63,13 +69,20 @@ def add_items(inv, dk, items: list[dict], note: str = "") -> dict:
     lines = {l["part"]: l for l in inv.list("order/po-line/", order=po["pk"], limit=1000)}
     added, failed = [], []
     for it in items:
-        qty = float(it.get("qty") or 0)
+        try:
+            qty = float(it.get("qty") or 0)
+            part_id = int(it["part_id"])
+            if isinstance(it["part_id"], bool) or not math.isfinite(qty):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, AttributeError):
+            failed.append({"part_id": it.get("part_id") if isinstance(it, dict) else None, "reason": "That line has no valid part or quantity."})
+            continue
         if qty <= 0:
             continue
         try:
-            spk = supplier_part(inv, dk, int(it["part_id"]), dkid)
+            spk = supplier_part(inv, dk, part_id, dkid)
         except OrderError as e:
-            failed.append({"part_id": it["part_id"], "reason": str(e)})
+            failed.append({"part_id": part_id, "reason": str(e)})
             continue
         n = (note or it.get("note") or "").strip()
         if spk in lines:
@@ -77,12 +90,14 @@ def add_items(inv, dk, items: list[dict], note: str = "") -> dict:
             notes = old.get("notes") or ""
             if n and n.lower() not in notes.lower():
                 notes = f"{notes}, {n}" if notes else n
-            inv.patch(f"order/po-line/{old['pk']}/", quantity=float(old["quantity"]) + qty, notes=notes[:500])
-            added.append({"part_id": it["part_id"], "qty": float(old["quantity"]) + qty, "increased": True})
+            total = float(old["quantity"]) + qty
+            inv.patch(f"order/po-line/{old['pk']}/", quantity=total, notes=notes[:500])
+            old["quantity"] = total
+            added.append({"part_id": part_id, "qty": total, "total": total, "added_qty": qty, "increased": True})
         else:
             ln = inv.post("order/po-line/", order=po["pk"], part=spk, quantity=qty, notes=n[:500])
             lines[spk] = ln
-            added.append({"part_id": it["part_id"], "qty": qty, "increased": False})
+            added.append({"part_id": part_id, "qty": qty, "total": qty, "added_qty": qty, "increased": False})
     return {"order": po["pk"], "reference": po.get("reference"), "added": added, "failed": failed}
 
 
@@ -112,7 +127,7 @@ def export_file(inv, fmt: str = "xlsx") -> tuple[bytes, str, str]:
     rows = export_rows(inv)
     if fmt == "csv":
         buf = io.StringIO()
-        csv.writer(buf).writerows(rows)
+        csv.writer(buf).writerows([[safe_cell(c) for c in r] for r in rows])
         return buf.getvalue().encode("utf-8-sig"), "text/csv", "digikey-order.csv"  # the BOM makes Excel read it as UTF-8
     from openpyxl import Workbook
     from openpyxl.styles import Font
@@ -121,6 +136,9 @@ def export_file(inv, fmt: str = "xlsx") -> tuple[bytes, str, str]:
     ws.title = "DigiKey order"
     for r in rows:
         ws.append(r)
+        for c in ws[ws.max_row]:
+            if isinstance(c.value, str):
+                c.data_type = "s"  # text, even when it starts with = (openpyxl would make it a formula)
     for c in ws[1]:
         c.font = Font(bold=True)
     for col, w in zip("ABCDE", (10, 26, 28, 50, 30)):

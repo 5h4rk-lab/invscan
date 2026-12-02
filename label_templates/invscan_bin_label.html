@@ -14,17 +14,22 @@ body { font-family: Arial, Helvetica, sans-serif; color: #000; }
     font-size: 8.5pt; font-weight: 800; letter-spacing: 0.15mm; line-height: 8mm; text-transform: uppercase;
     padding: 0 2.2mm; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+/* a long path (room / cabinet / drawer ...) shrinks to fit, then wraps to two lines, so the drawer name is not cut off */
+.band.b2 { font-size: 7pt; letter-spacing: 0.05mm; }
+.band.b3 { font-size: 6pt; letter-spacing: 0; line-height: 3.3mm; padding-top: 0.6mm; height: 7.4mm; white-space: normal; text-overflow: clip; }
+.band.b4 { font-size: 5.2pt; letter-spacing: 0; line-height: 3.3mm; padding-top: 0.6mm; height: 7.4mm; white-space: normal; text-overflow: clip; }
 
 .qr { position: absolute; left: 2mm; top: 9.6mm; width: 19.2mm; height: 19.2mm; }
 
 .name {
     position: absolute; left: 23.6mm; right: 2mm; top: 9.4mm;
-    font-size: 19pt; line-height: 1.0; font-weight: 800; white-space: nowrap; overflow: hidden;
+    font-size: 19pt; line-height: 1.0; font-weight: 800; white-space: nowrap; overflow: hidden; max-height: 13mm;
 }
 .name.s2 { font-size: 16pt; }
 .name.s3 { font-size: 13pt; }
 .name.s4 { font-size: 11pt; white-space: normal; line-height: 1.05; }
 .name.s5 { font-size: 9.5pt; white-space: normal; line-height: 1.1; }
+.name.s6 { font-size: 8pt; white-space: normal; line-height: 1.1; }
 
 .hint { position: absolute; left: 23.6mm; bottom: 2mm; font-size: 6pt; line-height: 1.15; font-weight: 700; }
 
@@ -35,14 +40,14 @@ body { font-family: Arial, Helvetica, sans-serif; color: #000; }
 
 {% block content %}
 <div class='frame'></div>
-<div class='band'>{% for place in location.get_ancestors %}{{ place.name }}{% if not forloop.last %} / {% endif %}{% empty %}Storage{% endfor %}</div>
+{% with pl=location.pathstring|length %}<div class='band{% if pl > 75 %} b4{% elif pl > 42 %} b3{% elif pl > 28 %} b2{% endif %}'>{% for place in location.get_ancestors %}{{ place.name }}{% if not forloop.last %} / {% endif %}{% empty %}Storage{% endfor %}</div>{% endwith %}
 
 {% with pk=location.pk|stringformat:"s" %}{% with url="__APP_URL__/#loc/"|add:pk %}
 <img class='qr' alt="{% trans 'QR code' %}" src='{% qrcode url %}'>
 {% endwith %}{% endwith %}
 
 {% with n=location.name|length %}
-<div class='name{% if n > 22 %} s5{% elif n > 14 %} s4{% elif n > 9 %} s3{% elif n > 6 %} s2{% endif %}'>{{ location.name }}</div>
+<div class='name{% if n > 34 %} s6{% elif n > 22 %} s5{% elif n > 14 %} s4{% elif n > 9 %} s3{% elif n > 6 %} s2{% endif %}'>{{ location.name }}</div>
 {% endwith %}
 <div class='hint'>Scan to see<br>what is inside</div>
 __MARK__

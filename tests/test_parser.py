@@ -121,3 +121,32 @@ def test_pn_with_an_underscore_in_the_customer_field_is_used_as_the_sku():
     raw = f"[)>{RS}06{GS}P2521-IS32CG5317EVK_KIT-ND{GS}1PIS32CG5317EVK_KIT{GS}Q1{GS}12Z15772483{GS}13Z999999{EOT}"
     s = parse_scan(raw)
     assert s.supplier_sku == "2521-IS32CG5317EVK_KIT-ND" and s.customer_ref == "" and s.mpn == "IS32CG5317EVK_KIT"
+
+
+def test_dk_pn_regex_is_linear_on_long_dash_runs():
+    import time
+    from invscan.parser import DK_PN
+    t = time.time()
+    for n in (20_000, 40_000):
+        assert not DK_PN.match("A" + "-" * n)
+        assert not DK_PN.match("A" + "-" * n + "-ND")        # no digit anywhere
+    assert time.time() - t < 0.5
+    assert DK_PN.match("296-19733-5-ND") and DK_PN.match("P15BQCT-ND") and not DK_PN.match("PQCT-ND")
+    assert not DK_PN.match("A1" + "-" * 100 + "-ND")        # longer than any real DigiKey number
+
+
+def test_huge_scan_text_is_refused_quickly():
+    import time
+    t = time.time()
+    with pytest.raises(ScanError, match="too long"):
+        parse_scan("1P" + "A" * 200_000)
+    assert time.time() - t < 0.5
+
+
+def test_scan_errors_are_plain_english():
+    with pytest.raises(ScanError) as e:
+        parse_scan("https://example.com")
+    assert "not a DigiKey, Mouser or NXP bag label" in str(e.value)
+    with pytest.raises(ScanError) as e:
+        parse_scan("RL81C221MDN1KX")                          # a Mouser part number alone, not a bag label
+    assert "not a DigiKey, Mouser or NXP bag label" in str(e.value) and "(1P)" not in str(e.value)

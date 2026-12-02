@@ -29,6 +29,22 @@ PAGE_PX, ROW_BYTES, PAGE_PT = 170, 22, 68     # the page across the tape, as the
 BAND, SHIFT, SLACK = 114, 1, 2                # printable dots (16 mm), first column, rounding rows tolerated
 MAX_LABELS = 30                               # one job; stops a "print everything" click from emptying the cassette
 TRIES = 5
+MAX_MM = 100                                  # the designs are 75 mm; anything much longer is a mistake that eats tape
+MAX_PX = int(MAX_MM / 25.4 * DPI)
+MAX_WAITING = 5                               # jobs already waiting in the CUPS queue before we stop adding more
+BUSY_PAUSE = 30                               # seconds to wait before looking at a busy queue again
+
+
+class PrintUncertain(ValueError):
+    """lp did not answer: CUPS may already hold the job, so it must not be sent again."""
+
+
+class QueueBusy(Exception):
+    """The printer queue already has jobs waiting (printer off or stuck). Keep the label and try again later."""
+
+
+class QueueMissing(OSError):
+    """No CUPS queue with that name (or CUPS is not running yet): retried a few times, then given up."""
 
 
 def read_pgm(data: bytes) -> tuple[int, int, bytes]:
@@ -97,11 +113,19 @@ def make_pdf(pages: list[bytes], w: int) -> bytes:
     return bytes(out)
 
 
-def pick(rows: list[dict], start: int, handled: set[int], prefix: str = "invscan Tape") -> tuple[list[dict], list[dict]]:
+def unfinished(rows: list[dict], start: int, prefix: str = "invscan Tape") -> set[int]:
+    """Tape labels that were still being made when we started (pk <= start): they print when they finish."""
+    return {r["pk"] for r in rows if r["pk"] <= start and r.get("output_type") == "label" and r.get("plugin") == "inventreelabel"
+            and (r.get("template_name") or "").lower().startswith(prefix.lower()) and not r.get("complete") and not r.get("errors")}
+
+
+def pick(rows: list[dict], start: int, handled: set[int], prefix: str = "invscan Tape",
+         resume: frozenset | set = frozenset()) -> tuple[list[dict], list[dict]]:
     """From InvenTree's list of generated files: (labels ready to print, oldest first; labels InvenTree failed to make)."""
     ready, failed = [], []
     for r in sorted(rows, key=lambda r: r["pk"]):
-        if r["pk"] <= start or r["pk"] in handled or r.get("output_type") != "label" or r.get("plugin") != "inventreelabel":
+        if (r["pk"] <= start and r["pk"] not in resume) or r["pk"] in handled or r.get("output_type") != "label" \
+                or r.get("plugin") != "inventreelabel":
             continue
         if not (r.get("template_name") or "").lower().startswith(prefix.lower()):
             continue
@@ -113,8 +137,19 @@ def pick(rows: list[dict], start: int, handled: set[int], prefix: str = "invscan
 
 
 def media_url(base: str, output: str) -> str:
-    """The file's address on our own server: the token is never sent anywhere else, whatever the record says."""
-    return base.rstrip("/") + urllib.parse.urlparse(output).path
+    """The file's address on our own server, or ValueError. The token is only ever sent to the configured host, whatever
+    the record says: the path must start with /media/ and may not climb, double a slash, or carry a user name."""
+    if not isinstance(output, str) or not output or "@" in output or "\\" in output or any(ord(c) < 32 or ord(c) == 127 for c in output):
+        raise ValueError("the file address looks wrong")
+    b, u = urllib.parse.urlparse(base), urllib.parse.urlparse(output)
+    if u.scheme or u.netloc:
+        if (u.scheme, u.netloc) != (b.scheme, b.netloc):
+            raise ValueError("the file is on another server")
+    path = urllib.parse.unquote(u.path)
+    if not u.path.startswith("/media/") or "//" in u.path or "//" in path or ".." in path.split("/") or "." in path.split("/") \
+            or "\\" in path:
+        raise ValueError("the file address is not under /media/")
+    return urllib.parse.urlunparse((b.scheme, b.netloc, b.path.rstrip("/") + urllib.parse.quote(u.path, safe="/%"), "", "", ""))
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -134,7 +169,22 @@ class Server:
 
     def outputs(self) -> list[dict]:
         data = json.loads(self.fetch(f"{self.url}/api/data-output/?ordering=-pk&limit=50"))
-        return data["results"] if isinstance(data, dict) else data
+        rows = data.get("results") if isinstance(data, dict) else data
+        if not isinstance(rows, list):
+            raise ValueError("InvenTree gave an answer without a list of results")
+        return [r for r in rows if isinstance(r, dict) and isinstance(r.get("pk"), int)]
+
+
+def check_queue(printer: str) -> None:
+    """Before sending: the CUPS queue must exist, and must not already hold a pile of waiting jobs (printer off or stuck:
+    CUPS would keep every job and print them all when it comes back, however old)."""
+    r = subprocess.run(["lpstat", "-p", printer], timeout=20, capture_output=True)
+    if r.returncode != 0:
+        raise QueueMissing(f"there is no CUPS queue called {printer} (or CUPS is not running)")
+    r = subprocess.run(["lpstat", "-o", printer], timeout=20, capture_output=True)
+    waiting = len([ln for ln in r.stdout.decode(errors="replace").splitlines() if ln.strip()])
+    if waiting > MAX_WAITING:
+        raise QueueBusy(f"{waiting} jobs are already waiting on {printer}; is the printer on? Not adding more")
 
 
 def print_pdf(label_pdf: bytes, title: str, printer: str, dry_dir: str | None) -> int:
@@ -142,9 +192,12 @@ def print_pdf(label_pdf: bytes, title: str, printer: str, dry_dir: str | None) -
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp, "label.pdf")
         src.write_bytes(label_pdf)
-        subprocess.run(["gs", "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pgmraw", f"-r{DPI}", "-dTextAlphaBits=4",
-                        "-dGraphicsAlphaBits=4", f"-dLastPage={MAX_LABELS + 1}", "-o", f"{tmp}/p%04d.pgm", str(src)],
-                       check=True, timeout=120, capture_output=True)
+        try:
+            subprocess.run(["gs", "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pgmraw", f"-r{DPI}", "-dTextAlphaBits=4",
+                            "-dGraphicsAlphaBits=4", f"-dLastPage={MAX_LABELS + 1}", "-o", f"{tmp}/p%04d.pgm", str(src)],
+                           check=True, timeout=120, capture_output=True)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:   # trying again will not turn it into a PDF
+            raise ValueError("Ghostscript could not read it as a PDF") from e
         images = [read_pgm(p.read_bytes()) for p in sorted(Path(tmp).glob("p*.pgm"))]
         if not images:
             raise ValueError("the PDF has no pages")
@@ -153,6 +206,10 @@ def print_pdf(label_pdf: bytes, title: str, printer: str, dry_dir: str | None) -
         if len({w for w, _, _ in images}) > 1:
             raise ValueError("labels of different lengths in one job")
         w = images[0][0]
+        if w > MAX_PX:
+            raise ValueError(f"label is {w / DPI * 25.4:.0f} mm long; the longest allowed is {MAX_MM} mm (too long: it would waste tape)")
+        if any(not any(b < 150 for b in px) for _, _, px in images):
+            raise ValueError("a label is blank; nothing to print")
         job = make_pdf([tape_page(*im) for im in images], w)
         out = Path(dry_dir or tmp, f"{title}.pdf")
         out.write_bytes(job)
@@ -160,20 +217,27 @@ def print_pdf(label_pdf: bytes, title: str, printer: str, dry_dir: str | None) -
         if dry_dir:
             print(f"dry run: {out} ({len(images)} label(s), {size})", flush=True)
         else:
-            subprocess.run(["lp", "-d", printer, "-o", f"PageSize={size}", "-t", title, str(out)], check=True, timeout=60,
-                           capture_output=True)
+            check_queue(printer)
+            try:
+                subprocess.run(["lp", "-d", printer, "-o", f"PageSize={size}", "-t", title, str(out)], check=True, timeout=60,
+                               capture_output=True)
+            except subprocess.TimeoutExpired:
+                raise PrintUncertain("lp did not answer in 60 s; CUPS may already hold the job. Check the printer queue "
+                                     "(lpstat -o) before printing it again") from None
     return len(images)
 
 
 def run(server: Server, printer: str, dry_dir: str | None, poll: float) -> None:
-    start, handled, tries = None, set(), {}
+    start, handled, tries, resume = None, set(), {}, set()
     while True:
         try:
             rows = server.outputs()
             if start is None:                          # never print what was made while we were not running
                 start = max((r["pk"] for r in rows), default=0)
-                print(f"watching {server.url} for tape labels newer than #{start}; printer {printer}", flush=True)
-            ready, failed = pick(rows, start, handled)
+                resume = unfinished(rows, start)       # ...except those still being made: they print when finished
+                print(f"watching {server.url} for tape labels newer than #{start}; printer {printer}"
+                      + (f"; also waiting for {sorted(resume)}" if resume else ""), flush=True)
+            ready, failed = pick(rows, start, handled, resume=resume)
             for r in failed:
                 handled.add(r["pk"])
                 print(f"#{r['pk']}: InvenTree could not make it: {r['errors']}", flush=True)
@@ -183,7 +247,11 @@ def run(server: Server, printer: str, dry_dir: str | None, poll: float) -> None:
                     n = print_pdf(server.fetch(media_url(server.url, r["output"])), f"invscan-{pk}", printer, dry_dir)
                     handled.add(pk)
                     print(f"#{pk}: sent {n} label(s) of '{r['template_name']}'", flush=True)
-                except ValueError as e:                # will not get better by trying again
+                except QueueBusy as e:                 # keep the label; look again later, oldest first
+                    print(f"#{pk}: holding off: {e}", flush=True)
+                    time.sleep(BUSY_PAUSE)
+                    break
+                except ValueError as e:                # will not get better by trying again (also PrintUncertain)
                     handled.add(pk)
                     print(f"#{pk}: not printed: {e}", flush=True)
                 except (OSError, subprocess.SubprocessError) as e:
@@ -208,7 +276,7 @@ def main() -> int:
     if args.file:
         try:
             n = print_pdf(Path(args.file).read_bytes(), "invscan-file", args.printer, args.dry_dir)
-        except ValueError as e:
+        except (ValueError, OSError, subprocess.SubprocessError) as e:
             print(f"not printed: {e}", file=sys.stderr)
             return 1
         print(f"sent {n} label(s)")

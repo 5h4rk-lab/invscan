@@ -3,6 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0A1830">
+<link rel="manifest" href="/static/manifest.webmanifest">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="invscan">
@@ -13,7 +14,7 @@
 <link rel="stylesheet" href="/static/app.css">
 <script>{const i=new Image();i.onload=()=>{document.querySelector("link[rel=icon]").href=i.src};i.src="/static/brand/icon-64.png"}</script>
 </head><body>
-<header class="top"><a class="brand" href="#home" aria-label="invscan home"><img class="hen" src="/static/brand/logo.png" onerror="this.onerror=null;this.src='/static/hen.png'" alt="" width="38" height="42"><b>invscan</b></a><span class="sp"></span><button id="pinBtn" type="button">PIN</button></header>
+<header class="top"><a class="brand" href="#home" aria-label="invscan home"><img class="hen" src="/static/brand/logo.png" alt="" width="38" height="42" decoding="async"><b>invscan</b></a><span class="sp"></span><button id="pinBtn" type="button">PIN</button></header>
 
 <aside id="treeSide" aria-label="Categories" hidden></aside>
 
@@ -53,7 +54,7 @@
    <button id="handBtn" class="btn" type="button"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3.5"/><path d="M12 8.5v7M8.5 12h7"/></svg>Add by hand</button>
   </div>
   <input id="ocrPhoto" type="file" accept="image/*" capture="environment" hidden>
-  <div class="qtyrow"><input id="qty" class="field" inputmode="numeric" placeholder="Quantity, if the label has none" aria-label="Quantity if the label has none"></div>
+  <div class="qtyrow"><input id="qty" class="field" inputmode="numeric" placeholder="Quantity, only if the label has none" aria-label="Quantity, only if the label has none. Used for the next bag only."></div>
   <p class="muted sm" style="margin-top:12px">Bin labels scan live. Bags are most reliable as a photo: tap the code to focus, then shoot.</p>
   <div class="feed" id="feed"></div>
  </section>
@@ -74,7 +75,7 @@
 
  <section id="v-find" class="view" hidden>
   <div class="findhead"><h1>Find</h1><span class="muted sm" id="findSub"></span></div>
-  <div class="findbar"><label class="searchbox plain"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg><input id="q" class="field search" type="search" placeholder="Search parts, specs, or a note you wrote" enterkeyhint="search" autocomplete="off" aria-label="Search parts"><button type="button" class="clearbtn" id="qClear" hidden aria-label="Clear search">&times;</button></label></div>
+  <div class="findbar"><label class="searchbox plain"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg><input id="q" class="field search" type="search" placeholder="Search parts, specs, notes" enterkeyhint="search" autocomplete="off" aria-label="Search parts"><button type="button" class="clearbtn" id="qClear" hidden aria-label="Clear search">&times;</button></label></div>
   <div id="res"></div>
  </section>
 </main>
@@ -87,10 +88,11 @@
  <a href="#builds" data-v="builds"><svg viewBox="0 0 24 24"><path d="M9 4h6v3H9zM7 5.5H6a1 1 0 00-1 1V20a1 1 0 001 1h12a1 1 0 001-1V6.5a1 1 0 00-1-1h-1M9 12h6M9 16h4"/></svg>Builds</a>
 </nav>
 
+<div id="toasts" role="status" aria-live="polite" popover="manual"></div>
+
 <div id="pop" class="pop" role="tooltip" hidden></div>
 
 <dialog id="sheet"><form id="sheetForm" method="dialog"></form></dialog>
 
-<script src="/static/vendor/zxing-reader.js"></script>
 <script src="/static/app.js"></script>
 </body></html>

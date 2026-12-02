@@ -142,16 +142,20 @@ def _shape(tok: str) -> float:
     return (1.0 if min(letters, digits) >= 2 else 0.0) + (1.0 if 8 <= len(tok) <= 20 else 0.0) + (0.5 if letters >= 3 else 0.0)
 
 
+MAX_QTY = 1_000_000  # the most one stock line may hold (the same limit as a label's quantity)
+MAX_TEXT = 8000  # OCR text beyond this is noise; the matching below is not meant for megabytes
+
+
 def extract(text: str) -> Extracted:
-    up = (text or "").upper()
+    up = (text or "")[:MAX_TEXT].upper()
     ex = Extracted()
     up = up.replace("@", "0")
     ex.dk_pns = digikey_numbers(up)
     ex.dk_pn = ex.dk_pns[0] if ex.dk_pns else None
     ex.dk_guesses = digikey_guesses(up)
 
-    q = Counter(int(n) for n in re.findall(r"(?:QTY\.?|QUANTITY)[:\s]+(\d{1,6})\b", up))
-    ex.qty = q.most_common(1)[0][0] if q else None
+    q = Counter(int(n.replace(",", "")) for n in re.findall(r"(?:QTY\.?|QUANTITY)[:\s]+(\d{1,3}(?:,\d{3})+|\d{1,9})\b", up))
+    ex.qty = next((n for n, _ in q.most_common() if 0 < n <= MAX_QTY), None)
     lots = Counter(_clean(x) for x in re.findall(r"\bLOT[:#\s]*([A-Z0-9][A-Z0-9.\-/]{3,})", up))
     ex.lot = next((k for k, _ in lots.most_common() if len(k) >= 4 and any(c.isdigit() for c in k)), "")
     dates = Counter(re.findall(r"\bDATE(?:\s*CODE)?[:\s]*(\d{4})\b", up))

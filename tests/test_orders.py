@@ -46,7 +46,7 @@ class Inv:
 def test_first_add_starts_the_list_and_picks_cut_tape():
     inv = Inv()
     r = add_items(inv, None, [{"part_id": 7, "qty": 25}], "Little Foot rev F")
-    assert r["reference"] == "PO-0005" and r["added"] == [{"part_id": 7, "qty": 25.0, "increased": False}]
+    assert r["reference"] == "PO-0005" and r["added"] == [{"part_id": 7, "qty": 25.0, "total": 25.0, "added_qty": 25.0, "increased": False}]
     assert inv.pos[0]["description"] == DESC
     assert inv.lines[0]["part"] == 71 and inv.lines[0]["notes"] == "Little Foot rev F"  # CT-ND, not the reel
 
@@ -55,7 +55,7 @@ def test_a_part_already_listed_gets_more_quantity_and_both_reasons():
     inv = Inv()
     add_items(inv, None, [{"part_id": 7, "qty": 25}], "Little Foot rev F")
     r = add_items(inv, None, [{"part_id": 7, "qty": 10}], "Hover Toy")
-    assert r["added"][0] == {"part_id": 7, "qty": 35.0, "increased": True} and len(inv.lines) == 1
+    assert r["added"][0] == {"part_id": 7, "qty": 35.0, "total": 35.0, "added_qty": 10.0, "increased": True} and len(inv.lines) == 1  # the UI can say "now 35"
     assert inv.lines[0]["notes"] == "Little Foot rev F, Hover Toy"
     add_items(inv, None, [{"part_id": 7, "qty": 1}], "hover toy")  # the same reason again is not repeated
     assert inv.lines[0]["notes"] == "Little Foot rev F, Hover Toy"
@@ -86,3 +86,25 @@ def test_marking_the_list_ordered_closes_it_and_needs_an_open_list():
     assert open_order(inv) is None
     add_items(inv, None, [{"part_id": 7, "qty": 1}])
     assert mark_ordered(inv) == {"reference": "PO-0005"} and ("order/po/5/issue/", {}) in inv.posted
+
+
+def test_s05_exported_cells_that_start_like_a_formula_are_neutralised():
+    inv = Inv()
+    evil = '=HYPERLINK("http://evil","x")'
+    add_items(inv, None, [{"part_id": 7, "qty": 1}], evil)
+    data, _, _ = export_file(inv, "csv")
+    assert b"'=HYPERLINK" in data and b",=HYPERLINK" not in data
+    from openpyxl import load_workbook
+    xdata, _, _ = export_file(inv, "xlsx")
+    cell = [c for row in load_workbook(io.BytesIO(xdata)).active.iter_rows() for c in row if c.value and "HYPERLINK" in str(c.value)][0]
+    assert cell.data_type == "s"  # a text cell, never a formula
+    from invscan.orders import safe_cell
+    for s in ("=1+1", "+1", "-1+2", "@x", "\tx", "\rx"):
+        assert safe_cell(s) == "'" + s
+    assert safe_cell("RES 15 OHM") == "RES 15 OHM" and safe_cell(25) == 25
+
+
+def test_b11_bad_items_are_reported_not_crashes():
+    inv = Inv()
+    r = add_items(inv, None, [{"part_id": "abc", "qty": 1}, {"qty": 1}, {"part_id": 7, "qty": float("nan")}, {"part_id": 7, "qty": 2}])
+    assert [a["part_id"] for a in r["added"]] == [7] and len(r["failed"]) == 3

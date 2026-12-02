@@ -82,10 +82,12 @@ def test_placeholder_load_id_does_not_collide():
     assert batch_key(a) != batch_key(b)  # two different parts, same SO, placeholder load id
 
 
-def test_real_load_id_key_is_unchanged():
+def test_old_load_id_key_gets_the_part_id_and_the_legacy_key_is_kept():
     from invscan.ingest import batch_key
     from tests.test_parser import REAL
-    assert batch_key(parse_scan(REAL)) == "DK-11111111-333333"  # keeps existing stock #10 matching
+    from invscan.ingest import legacy_batch_key
+    assert legacy_batch_key(parse_scan(REAL)) == "DK-11111111-333333"  # how stock #10 was stored
+    assert batch_key(parse_scan(REAL)) == "DK-11111111-333333-1044426"  # now with the DigiKey part id (M-04)
 
 
 def test_note_roundtrip():
@@ -129,6 +131,7 @@ def test_pin_gate_and_rate_limit(monkeypatch):
     monkeypatch.setenv("SCAN_PIN", "4321")
     monkeypatch.delenv("INVSCAN_ALLOW_NO_PIN", raising=False)
     server._fails.clear()
+    server._global_fails.clear()
     c = TestClient(server.app)
     assert c.get("/api/home").status_code == 401                      # no PIN: asked, not counted
     for _ in range(server.MAX_BAD_PINS):
@@ -136,6 +139,7 @@ def test_pin_gate_and_rate_limit(monkeypatch):
     assert c.get("/api/home", headers={"X-Pin": "0000"}).status_code == 429   # locked out
     assert c.get("/api/home", headers={"X-Pin": "4321"}).status_code == 429   # even the right one, for a minute
     server._fails.clear()
+    server._global_fails.clear()
 
 
 def test_no_pin_configured_refuses_to_run(monkeypatch):
@@ -161,7 +165,9 @@ def test_print_plan():
     ok = [{"id": "m1", "name": "Brother", "ok": True}]
     down = [{"id": "m1", "name": "Brother", "ok": False, "error": "Driver 'brother' not found"}]
     p = plan_print("stocklocation", tpls, ok, None, None)
-    assert (p["plugin"], p["machine"], p["template"]) == ("inventreelabelmachine", "m1", 4)   # prefers the QR + Text label
+    assert (p["plugin"], p["machine"], p["template"]) == ("inventreelabel", None, 4)          # no machine asked for: PDF, never "first healthy printer"
+    p = plan_print("stocklocation", tpls, ok, "m1", None)
+    assert (p["plugin"], p["machine"], p["template"]) == ("inventreelabelmachine", "m1", 4)   # an explicit machine; prefers the QR + Text label
     p = plan_print("stocklocation", tpls, down, "m1", 5)
     assert (p["plugin"], p["machine"], p["template"]) == ("inventreelabel", None, 5)         # falls back to PDF
     assert "Driver" in p["fallback"]
@@ -304,3 +310,60 @@ def test_mouser_part_gets_digikeys_photo_when_mouser_will_not_hand_over_its_own(
     r = ing.ingest(Fake(), scan, 1, dk=dk, mouser=M())
     assert r.status == "created" and saved == [("RL81C221MDN1KX", "https://mm.digikey.com/pic.jpg")]
     assert dk.asked == [("RL81C221MDN1KX", None)]  # asked for the same manufacturer part, no DigiKey number
+
+
+def test_label_quantity_wins_over_a_typed_quantity():
+    inv = Fake()
+    assert ingest(inv, parse_scan(REAL), 7, qty=3).status == "created"   # label says Q10
+    assert inv.stock[0]["quantity"] == 10
+
+
+def test_typed_quantity_is_used_only_when_the_label_has_none():
+    inv = Fake()
+    assert ingest(inv, parse_scan(REAL.replace("Q10", "Q")), 7, qty=3).status == "created"
+    assert inv.stock[0]["quantity"] == 3
+
+
+def test_quantity_has_an_upper_bound_and_plain_messages():
+    r = ingest(Fake(), parse_scan(REAL.replace("Q10", "Q99999999")), 7)
+    assert r.status == "error" and "1,000,000" in r.message
+    r = ingest(Fake(), parse_scan(REAL.replace("Q10", "Q")), 7)
+    assert r.status == "error" and "no quantity" in r.message.lower() and "supply qty" not in r.message
+    assert ingest(Fake(), parse_scan(REAL.replace("Q10", "Q1000000")), 7).status == "created"
+
+
+def test_old_label_key_includes_the_part_so_a_different_part_in_the_box_is_not_refused():
+    from invscan.ingest import batch_key
+    a = parse_scan(REAL)
+    b = parse_scan(REAL.replace("12Z1044426", "12Z7777777").replace("1PMSP430F2012TN", "1POTHERPART"))
+    assert (a.sales_order, a.load_id) == (b.sales_order, b.load_id)
+    assert batch_key(a) != batch_key(b)
+    inv = Fake()
+    assert ingest(inv, a, 7).status == "created" and ingest(inv, b, 7).status == "created"
+    assert ingest(inv, a, 7).status == "duplicate"
+
+
+def test_stock_scanned_before_the_key_changed_is_still_a_duplicate_for_the_same_part():
+    inv = Fake()
+    s = parse_scan(REAL)
+    assert ingest(inv, s, 7).status == "created"
+    inv.stock[0]["batch"] = "DK-11111111-333333"                       # how it was stored before 12Z joined the key
+    assert ingest(inv, s, 7).status == "duplicate" and len(inv.stock) == 1
+    other = parse_scan(REAL.replace("12Z1044426", "12Z7777777").replace("1PMSP430F2012TN", "1POTHERPART"))
+    assert ingest(inv, other, 7).status == "created"                    # a different part is not refused
+
+
+def test_two_simultaneous_scans_of_one_bag_make_one_stock_line():
+    import threading
+    import time
+
+    class Slow(Fake):
+        def post(self, path, **b):
+            if path == "stock/":
+                time.sleep(0.15)
+            return super().post(path, **b)
+    inv, s, out = Slow(), parse_scan(REAL), []
+    ts = [threading.Thread(target=lambda: out.append(ingest(inv, s, 7).status)) for _ in range(2)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert sorted(out) == ["created", "duplicate"] and len(inv.stock) == 1

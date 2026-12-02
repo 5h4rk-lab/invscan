@@ -1,7 +1,17 @@
-ZXingWASM.setZXingModuleOverrides({ locateFile: p => "/static/vendor/" + p });
 const $ = s => document.querySelector(s);
+{ const lg = $(".top .hen"); const fall = () => { lg.src = "/static/hen.png"; }; lg.addEventListener("error", fall, { once: true }); if (lg.complete && !lg.naturalWidth) fall(); }
+const ls = (k, fb) => { try { return JSON.parse(localStorage.getItem(k)) ?? fb; } catch { return fb; } };  // a damaged saved value must never stop the page
+let zxP = null;  // the code reader is only loaded when scanning needs it
+function zxReady() {
+  return zxP ||= new Promise((ok, no) => {
+    const set = () => { ZXingWASM.setZXingModuleOverrides({ locateFile: p => "/static/vendor/" + p }); ok(); };
+    if (window.ZXingWASM) return set();
+    const sc = document.createElement("script"); sc.src = "/static/vendor/zxing-reader.js"; sc.onload = set;
+    sc.onerror = () => { zxP = null; no(new Error("Could not load the code reader. Check your connection.")); }; document.head.append(sc);
+  });
+}
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const state = { pin: localStorage.pin || "", bin: JSON.parse(localStorage.bin || "null"), view: "", cam: null, paused: false, last: "", lastT: 0, lastSeen: 0, busy: false, firstHome: true, open: new Set(JSON.parse(localStorage.treeOpen || "[]")), hoverEl: null, cats: [], cat: { id: null, q: "", sort: "relevance", f: {} } };
+const state = { pin: localStorage.pin || "", bin: ls("bin", null), view: "", cam: null, paused: false, last: "", lastT: 0, lastSeen: 0, busy: false, firstHome: true, open: new Set(ls("treeOpen", [])), hoverEl: null, cats: [], cat: { id: null, q: "", sort: "relevance", f: {} } };
 
 /* ---------- api ---------- */
 function setPin(p) {
@@ -10,28 +20,49 @@ function setPin(p) {
 }
 function askPin() {
   return new Promise(res => openSheet(`<h3>Enter your PIN</h3><p class="muted sm">Needed once per device.</p>
-    <input class="field" name="pin" type="password" autocomplete="current-password" required autofocus>
+    <input class="field" name="pin" aria-label="PIN" type="password" autocomplete="current-password" required autofocus>
     <button class="btn primary" type="submit">Unlock</button>`, f => { res(f.get("pin")); }, () => res(null)));
 }
-async function api(path, body, retry = true, method) {
+const NOCONN = "Cannot reach invscan. Check your connection.";
+async function api(path, body, retry = true, method, signal) {
   const hdr = { "Content-Type": "application/json", "X-Pin": state.pin };
-  const r = await fetch(path, method ? { method, headers: hdr, body: body ? JSON.stringify(body) : undefined } : body ? { method: "POST", headers: hdr, body: JSON.stringify(body) } : { headers: { "X-Pin": state.pin } });
-  if (r.status === 401 && retry) { const p = await askPin(); if (p) { setPin(p); return api(path, body, false, method); } }
+  const opts = method ? { method, headers: hdr, body: body ? JSON.stringify(body) : undefined } : body ? { method: "POST", headers: hdr, body: JSON.stringify(body) } : { headers: { "X-Pin": state.pin } };
+  let r;
+  try { r = await fetch(path, { ...opts, signal }); }
+  catch (e) { throw Object.assign(new Error(e.name === "AbortError" ? "No answer from the server." : NOCONN), { net: true, timeout: e.name === "AbortError" }); }  // never show the browser's "Failed to fetch"
+  if (r.status === 401 && retry) { const p = await askPin(); if (p) { setPin(p); return api(path, body, false, method, signal); } }
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(typeof j.detail === "string" ? j.detail : "Request failed (" + r.status + ")");
+  if (!r.ok) throw Object.assign(new Error(typeof j.detail === "string" ? j.detail : Array.isArray(j.detail) ? "Check the numbers and try again." : r.status >= 500 ? "The server had a problem (" + r.status + "). Try again in a moment." : "Request failed (" + r.status + ")"), { status: r.status });
   return j;
+}
+/* a failed load is an error card with Retry, never an empty list */
+function showFail(box, e, retry, what = "") {
+  box.innerHTML = `<div class="card errcard" role="alert"><b>${esc(e.net || !what ? e.message : what + ": " + e.message)}</b><div class="acts"><button class="btn sm" type="button" data-retry>Retry</button></div></div>`;
+  box.querySelector("[data-retry]").onclick = () => retry();
 }
 const img = (u, n) => u ? `<img class="thumb" src="${esc(u)}" alt="" loading="lazy">` : `<div class="thumb empty">${esc((n || "?").slice(0, 3))}</div>`;
 const tag = (path, unplaced, id) => `<${id ? `a href="#loc/${id}"` : "span"} class="tag${unplaced ? " warn" : ""}${id ? " link" : ""}" title="${esc(path)}">${esc(path).split("/").map(s => s.replace(/ /g, "&nbsp;")).join("/&#8203;")}</${id ? "a" : "span"}>`;  // lines break only after a slash
 const safeUrl = u => /^https?:\/\//i.test(u || "") ? u : "";
-const plink = (id, html, cls = "") => `<a class="${cls}" href="#part/${id}">${html}</a>`;
+const plink = (id, html, cls = "") => `<a class="${cls}" href="#part/${id}"${/thumb-link/.test(cls) ? ' tabindex="-1" aria-hidden="true"' : ""}>${html}</a>`;  // the picture link repeats the name link: keep it out of the tab order
 const CHECK = '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>', WARN = '<svg viewBox="0 0 24 24"><path d="M12 7v6M12 17h.01"/></svg>', CROSS = '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>';
-function toast(t) { const d = document.createElement("div"); d.className = "toast"; d.textContent = t; document.body.append(d); setTimeout(() => d.remove(), 2400); }
+/* toasts live in a polite status region, in the top layer so they show above an open sheet; {action, onAction} adds a button such as Undo */
+function toast(t, o = {}) {
+  const box = $("#toasts"), d = document.createElement("div"); d.className = "toast";
+  const sp = document.createElement("span"); sp.textContent = t; d.append(sp);
+  let tm; const gone = () => { clearTimeout(tm); d.remove(); if (!box.children.length) try { box.hidePopover(); } catch { /* not open */ } };
+  if (o.action) { const b = document.createElement("button"); b.type = "button"; b.textContent = o.action; b.onclick = () => { gone(); o.onAction?.(); }; d.append(b); }
+  try { box.showPopover(); } catch { /* already open, or no popover support */ }
+  box.append(d);
+  const arm = () => { clearTimeout(tm); if (!o.sticky) tm = setTimeout(gone, o.ms || (o.action ? 7000 : 4500)); };
+  d.onmouseenter = d.onfocusin = () => clearTimeout(tm); d.onmouseleave = d.onfocusout = arm; arm();
+  return gone;
+}
 
 /* ---------- sheet ---------- */
 function openSheet(html, onSubmit, onCancel, cancelText = "Cancel") {
   const d = $("#sheet"), f = $("#sheetForm");
   f.innerHTML = html + `<button class="btn quiet" type="button" data-x>${cancelText}</button>`;
+  const h = f.querySelector("h3"); if (h) { h.id = "sheetTitle"; d.setAttribute("aria-labelledby", "sheetTitle"); } else d.removeAttribute("aria-labelledby");
   let done = false;
   f.onsubmit = async e => { e.preventDefault(); if (done) return; const fd = new FormData(f); done = true; d.close(); await onSubmit?.(fd); };
   f.querySelector("[data-x]").onclick = () => d.close();
@@ -44,12 +75,12 @@ const qbtn = (id, name, v) => `<button class="qbtn" type="button" data-qty data-
 function qtySheet(id, name, val, after) {
   openSheet(`<h3>How many <span class="mono">${esc(name)}</span>?</h3>
    <p class="muted sm">Set the exact number on hand. The change is kept in the item's history.</p>
-   <div class="stepper"><button class="btn" type="button" data-d="-1" aria-label="One less">-</button>
-    <input class="field mono" name="qty" type="number" inputmode="decimal" min="0" step="any" value="${esc(val)}" required autofocus>
+   <div class="stepper"><button class="btn" type="button" data-d="-1" aria-label="One less">&minus;</button>
+    <input class="field mono" name="qty" aria-label="Quantity" type="number" inputmode="decimal" min="0" step="any" value="${esc(val)}" required autofocus>
     <button class="btn" type="button" data-d="1" aria-label="One more">+</button></div>
    <button class="btn primary" type="submit">Save quantity</button>`,
     async f => {
-      try { const r = await api(`/api/stock/${id}/qty`, { qty: +f.get("qty") }); toast(`${name}: ${r.qty}`); after ? after(r) : refresh(); }
+      try { const r = await api(`/api/stock/${id}/qty`, { qty: +f.get("qty") }); peekCache.clear(); toast(`${name}: ${r.qty}`); after ? after(r) : refresh(); }
       catch (e) { toast(e.message); }
     });
   const i = $("#sheetForm input[name=qty]");
@@ -82,7 +113,6 @@ function finishManual(r) {
   state.view === "scan" || (location.hash = "#scan");
   showResult("ok", r.new_part ? "Added to inventory (new part)" : "Added to inventory", r, r.message ? esc(r.message) : "");
   card("", `<div class="name">${esc(r.name)}</div><div class="sm muted">Added ${esc(r.qty)} to ${esc(r.path || "")}</div>`, r.thumbnail);
-  if (r.stock_id) setTimeout(() => printSheet("stockitem", [r.stock_id], r.name), 150);  // a part added by hand has no label yet
 }
 function damagedSheet(prefill = "") {
   openSheet(`<h3>Label won't scan</h3>
@@ -179,10 +209,12 @@ $("#handBtn").onclick = () => handSheet();
 $("#dmgBtn").onclick = () => damagedSheet();
 
 /* ---------- printing ---------- */
+let printBusy = false;  // one print job at a time: a second tap while one is in flight would print twice
 async function printSheet(model, ids, title) {
+  if (printBusy) { toast("A label is still being sent. Wait for it to finish."); return; }
   let info;
   try { info = await api(`/api/printing?model=${model}&ids=${ids.join(",")}`); } catch (e) { toast(e.message); return; }
-  const tpls = info.templates[model] || [], saved = JSON.parse(localStorage.printPrefs || "{}");
+  const sv = ls("printPrefs", {}), tpls = info.templates[model] || [], saved = sv && typeof sv === "object" && !Array.isArray(sv) ? sv : {};
   if (!tpls.length) { toast("InvenTree has no enabled label template for this. Add one in InvenTree."); return; }
   const up = info.printers.filter(p => p.ok), down = info.printers.filter(p => !p.ok);
   const outDefault = up.find(p => p.id === saved.machine)?.id || up[0]?.id || "pdf";
@@ -205,19 +237,26 @@ async function printSheet(model, ids, title) {
     async f => {
       const out = f.get("out"), template = +f.get("template");
       localStorage.printPrefs = JSON.stringify({ ...saved, [out === "tape" ? model + "Tape" : model]: template, machine: out === "pdf" ? saved.machine : out });
-      toast(ids.length > 1 ? `Preparing ${ids.length} labels...` : "Preparing label...");
+      printBusy = true; document.body.classList.add("printing");
+      const stopMsg = toast(ids.length > 1 ? `Sending ${ids.length} labels...` : "Sending label...", { sticky: true });
       // the tape printer takes up to 30 labels per job; a job shares one blank lead, so batches of 30 waste the least
       const batches = out === "tape" ? Array.from({ length: Math.ceil(ids.length / 30) }, (_, i) => ids.slice(i * 30, i * 30 + 30)) : [ids];
       try {
         let last = null;
         for (const [i, batch] of batches.entries()) {
-          last = await api("/api/print", { model, ids: batch, template, machine: out === "pdf" ? null : out });
+          const ac = new AbortController(), t = setTimeout(() => ac.abort(), 60000);
+          try { last = await api("/api/print", { model, ids: batch, template, machine: out === "pdf" ? null : out }, true, undefined, ac.signal); }
+          catch (e) {
+            if (!e.net) throw e;  // no answer: the job may already be out there
+            openSheet(`<h3>No answer yet</h3><p class="sm">${i ? `${i * 30} of ${ids.length} labels were sent. ` : ""}The label may still print. Check the printer before you try again, or you may get two copies.</p>`, null, null, "Close"); return;
+          } finally { clearTimeout(t); }
           if (!last.ok) { openSheet(`<h3>Could not print</h3><p class="sm">${i ? `${i * 30} of ${ids.length} labels were sent. ` : ""}${esc(last.message)}</p>`, null, null, "Close"); return; }
         }
         if (last.mode === "printer") toast(batches.length > 1 ? `${ids.length} labels sent in ${batches.length} batches.` : last.message);
         else openSheet(`<h3>Label ready</h3>${last.message && last.message !== "PDF ready." ? `<p class="note">${esc(last.message)}</p>` : ""}
           <a class="btn primary" href="${esc(last.url)}" target="_blank" rel="noopener">Open label PDF</a>`, null, null, "Close");
       } catch (e) { toast(e.message); }
+      finally { stopMsg(); printBusy = false; document.body.classList.remove("printing"); }
     });
   const out = $("#sheet [name=out]"), tpl = $("#sheet [name=template]");
   out.onchange = () => { tpl.innerHTML = options(out.value); };
@@ -274,7 +313,7 @@ async function binSheet() {
    <label>Cabinet or shelf<input class="field" name="cabinet" list="dlCab" placeholder="Cabinet A" value="${esc(last.cabinet || "")}" autocomplete="off"></label>
    <div class="grid2"><label>Drawer<input class="field" name="drawer" list="dlDr" placeholder="Drawer 3" autocomplete="off"></label><label>Bin or box<input class="field" name="bin" list="dlBin" placeholder="Bin 2" autocomplete="off"></label></div>
    <datalist id="dlCab"></datalist><datalist id="dlDr"></datalist><datalist id="dlBin"></datalist>
-   <details><summary class="sm muted" style="cursor:pointer">Type a full path instead</summary><input class="field mono" name="path" placeholder="Room 204 / Cabinet A / Drawer 3 / Bin 2" style="margin-top:8px"></details>
+   <details><summary class="sm muted" style="cursor:pointer">Type a full path instead</summary><input class="field mono" name="path" aria-label="Full place path" placeholder="Room 204 / Cabinet A / Drawer 3 / Bin 2" style="margin-top:8px"></details>
    <button class="btn primary" type="submit">Use this place</button>
    <button class="btn" type="button" id="mkprint">Create it and print its label</button>
    <button class="btn" type="button" id="nobin">No bin label: I'll write a note instead</button>`,
@@ -330,7 +369,9 @@ const DOOR = '<svg viewBox="0 0 24 24"><path d="M5 21V4.5A1.5 1.5 0 016.5 3h11A1
 async function loadPlaces() {
   const box = $("#placesBody");
   box.innerHTML = `<div class="findhead"><h1>Places</h1></div><div class="tiles">${'<div class="ctile"><div class="sk" style="width:45%;height:34px"></div><div class="sk" style="width:70%;margin-top:14px"></div></div>'.repeat(3)}</div>`;
-  const all = await loadPlacesData();
+  let all;
+  try { all = state.places = await api("/api/places"); }
+  catch (e) { showFail(box, e, loadPlaces, "Could not load places"); box.insertAdjacentHTML("afterbegin", '<div class="findhead"><h1>Places</h1></div>'); return; }  // a failed request is not "no places yet"
   const top = all.filter(p => !p.parent && p.name !== "Unplaced"), rooms = top.filter(p => isRoom(p.name)).sort(byName), loose = top.filter(p => !isRoom(p.name)).sort(byName);
   const sub = id => kidsOf(id).sort(byName).map(k => k.name);
   const tile = p => `<a class="ctile" href="#loc/${p.id}"><span class="stack"><i class="glyph">${DOOR}</i></span><span class="n">${esc(p.items)}</span><b>${esc(p.name)}</b><small>${esc(sub(p.id).slice(0, 3).join(", ") || "Nothing inside yet")}${sub(p.id).length > 3 ? ", more" : ""}</small></a>`;
@@ -378,9 +419,12 @@ function showResult(kind, title, r, extra = "") {
 }
 async function sendBag(raw, note, extra = {}) {
   state.busy = true;
+  const typed = extra.qty ?? (+$("#qty").value || null); $("#qty").value = "";  // the typed quantity is for this one bag only
+  const again = { ...extra, qty: typed };
+  const qtyNote = r => typed && r.qty != null ? (+r.qty === +typed ? `Quantity ${esc(typed)} is the one you typed: the label has none.` : `The label says ${esc(r.qty)}, so the ${esc(typed)} you typed was not used.`) : "";
   try {
-    const r = await api("/api/scan", { raw, location_id: state.bin?.id ?? null, qty: +$("#qty").value || null, note: note || null, mouser_pn: extra.mouser_pn || null });
-    if (r.kind === "need_pn") { state.busy = false; return mouserSheet(raw, note); }
+    const r = await api("/api/scan", { raw, location_id: extra.loc ?? state.bin?.id ?? null, qty: typed, note: note || null, mouser_pn: extra.mouser_pn || null });
+    if (r.kind === "need_pn") { state.busy = false; return mouserSheet(raw, note, { ...again, mouser_pn: r.entered ?? extra.mouser_pn }, r.message || (extra.mouser_pn ? "That number needs its prefix, like 647-RL81C221MDN1KX. Check it against the P/N on the label." : "")); }
     if (r.kind === "part") { location.hash = "#part/" + r.part_id; }
     else if (r.kind === "bin") {
       setBin({ id: r.id, path: r.path });
@@ -389,21 +433,28 @@ async function sendBag(raw, note, extra = {}) {
       toast("Bin set");
     }
     else if (r.status === "created") {
-      showResult("ok", r.new_part ? "Added to inventory (new part)" : "Added to inventory", r, r.message ? esc(r.message) : "");
+      showResult("ok", r.new_part ? "Added to inventory (new part)" : "Added to inventory", r, [r.message ? esc(r.message) : "", qtyNote(r)].filter(Boolean).join("<br>"));
       card("", `<div class="name">${esc(r.name)}</div><div class="sm muted">Added ${esc(r.qty)} to ${esc(r.path || "")}</div>`, r.thumbnail);
     } else if (r.status === "duplicate") {
       showResult("dup", "Already in inventory. Nothing added.", r);
       card("dup", `<div class="name">${esc(r.name || r.mpn)}</div><div class="sm">Already scanned in.</div>`, r.thumbnail);
     } else { showResult("err", "Not added", { mpn: r.mpn }, esc(r.message)); card("err", `<div class="name">${esc(r.mpn)}</div><div class="sm">${esc(r.message)}</div>`); }
-  } catch (e) { showResult("err", "Not added", { mpn: "" }, esc(e.message)); card("err", `<div class="sm">${esc(e.message)}</div>`); }
+  } catch (e) {
+    const retry = e.net || e.status >= 500, msg = e.net ? "No connection. Nothing was added." : e.status >= 500 ? "The server had a problem. The bag may not have been added: try again, or look under Recently added on Home." : e.message;
+    showResult("err", "Not added", { mpn: "" }, esc(msg) + `<div class="acts" style="margin-top:8px">${retry ? '<button class="btn sm primary" type="button" id="resRetry">Try again</button>' : ""}${/quantity/i.test(msg) ? '<button class="btn sm" type="button" id="resQty">Type the quantity</button>' : ""}</div>`);
+    card("err", `<div class="sm">${esc(msg)}</div>`);
+    const rt = $("#resRetry"); if (rt) rt.onclick = () => { $("#result").hidden = true; sendBag(raw, note, again); };
+    const rq = $("#resQty"); if (rq) rq.onclick = () => { $("#qty").scrollIntoView({ block: "center" }); $("#qty").focus(); };
+    extra.onFail?.();  // a note that was typed in a sheet comes back
+  }
   state.busy = false;
 }
-function mouserSheet(raw, note) {
-  openSheet(`<h3>Mouser part number</h3>
+function mouserSheet(raw, note, extra = {}, msg = "") {
+  openSheet(`<h3>Mouser part number</h3>${msg ? `<p class="note">${esc(msg)}</p>` : ""}
     <p class="muted sm">Mouser's square code does not include the part number. Type the one printed after <b>P/N:</b> on the label, for example <span class="mono">647-RL81C221MDN1KX</span>. In a photo, include the long P/N barcode and it is read for you.</p>
-    <input class="field mono" name="pn" placeholder="647-RL81C221MDN1KX" required autocomplete="off" autocapitalize="characters" autofocus>
+    <input class="field mono" name="pn" aria-label="Mouser part number" placeholder="647-RL81C221MDN1KX" value="${esc(extra.mouser_pn || "")}" required autocomplete="off" autocapitalize="characters" autofocus>
     <button class="btn primary" type="submit">Add to inventory</button>`,
-    f => sendBag(raw, note, { mouser_pn: f.get("pn").trim() }));
+    f => sendBag(raw, note, { ...extra, mouser_pn: f.get("pn").trim() }));
 }
 function handleCode(text, extra = {}) {
   const now = Date.now();
@@ -412,27 +463,35 @@ function handleCode(text, extra = {}) {
   $("#finder").classList.add("hit"); setTimeout(() => $("#finder").classList.remove("hit"), 400);
   const isBag = /^\[\)>|\x1d|\u241d/.test(text);
   if (!isBag || state.bin) return sendBag(text, null, extra);
-  // bag without a bin: ask where it is going so it can be found later
+  noBinSheet(text, extra);
+}
+// bag without a bin: ask where it is going so it can be found later. If saving fails, the sheet comes back with the note still typed.
+function noBinSheet(text, extra = {}, prefill = "") {
   const mpn = (text.match(/33T/) ? (text.match(/30P([^\x1d␝]+)/) || [])[1] : (text.match(/1P([^\x1d␝]+)/) || [])[1]) || "this bag";  // NXP bags: 1P is an order code, 30P the part
   openSheet(`<h3>Where is it going?</h3>
     <p class="muted sm"><span class="mono">${esc(mpn)}</span> has no bin. Write where you put it and you can search for these words later.</p>
     <div id="haveSlot"></div>
-    <textarea class="field" name="note" placeholder="Blue box under the desk, left side" required autofocus></textarea>
+    <textarea class="field" name="note" aria-label="Where is it" placeholder="Blue box under the desk, left side" required autofocus>${esc(prefill)}</textarea>
     <button class="btn primary" type="submit">Save with note</button>
     <button class="btn" type="button" id="setbin">Set a bin instead</button>`,
-    f => sendBag(text, f.get("note").trim(), extra));
+    f => { const note = f.get("note").trim(); return sendBag(text, note, { ...extra, onFail: () => noBinSheet(text, extra, note) }); });
   $("#setbin").onclick = () => { $("#sheet").close(); setTimeout(binSheet, 60); };
   api("/api/check", { raw: text, mouser_pn: extra.mouser_pn || null }).then(c => {
     const slot = $("#haveSlot"); if (!slot || !(c.others || []).length) return;
-    slot.innerHTML = `<div class="have"><b>You already have ${esc(c.name || "this part")}</b>${c.others.map(o => `<div class="hv">${tag(o.path, o.unplaced)}<span class="mono">${esc(o.qty)} there</span><button class="btn sm primary" type="button" data-usebin="${esc(o.path)}">Put it there</button></div>`).join("")}</div>`;
+    slot.innerHTML = `<div class="have"><b>You already have ${esc(c.name || "this part")}</b>${c.others.map(o => `<div class="hv">${tag(o.path, o.unplaced)}<span class="mono">${esc(o.qty)} there</span><button class="btn sm primary" type="button" data-usebin="${esc(o.path)}">Put this bag there</button></div>`).join("")}</div>`;
     slot.querySelectorAll("[data-usebin]").forEach(bt => bt.onclick = async () => {
-      try { setBin(await api("/api/bin", { path: bt.dataset.usebin })); $("#sheet").close(); sendBag(text, null, extra); } catch (e) { toast(e.message); }
+      try {  // this bag only: the working bin stays as it was
+        const b = await api("/api/bin", { path: bt.dataset.usebin }); $("#sheet").close();
+        toast("This bag goes there. Your working bin is still " + (state.bin ? state.bin.path : "not set") + ".");
+        sendBag(text, null, { ...extra, loc: b.id });
+      } catch (e) { toast(e.message); }
     });
   }).catch(() => {});
 }
 // A Mouser square code has no part number: it is in the long "P/N:" barcode on the same label.
 const isMouserCode = s => /(\x1d|<GS>|\u241d)14K\d/.test(s) && !/(\x1d|<GS>|\u241d)1P/.test(s);
 async function readImage(src, w, h, draw, deep = false) {
+  await zxReady();
   const c = document.createElement("canvas"); c.width = w; c.height = h; const x = c.getContext("2d", { willReadFrequently: true });
   draw(x); const data = x.getImageData(0, 0, w, h);
   let rs = await ZXingWASM.readBarcodes(data, { formats: ["DataMatrix", "QRCode"], tryHarder: true, maxNumberOfSymbols: 3 });
@@ -491,7 +550,7 @@ $("#photo").onchange = async e => {
     const t = await readImage(bm, w, h, x => x.drawImage(bm, 0, 0, w, h), true);
     state.last = "";
     if (t) handleCode(t.text, { mouser_pn: t.mouser_pn }); else {
-      ocrFlow(f);  // no square code in the photo: read the printed text instead
+      ocrFlow(f, true);  // no square code in the photo: read the printed text instead
     }
   } catch (x) { card("err", `<div class="sm">${esc(x.message)}</div>`); }
   e.target.value = "";
@@ -527,9 +586,11 @@ function rotated(bm, deg, enlarge = 1, prep = "none") {
   }
   return c;
 }
-async function ocrFlow(file) {
+async function ocrFlow(file, noCode = false) {
   let stop = false;
-  openSheet(`<h3>Reading the label</h3><p class="muted sm" id="ocrMsg">Loading the text reader (first time only)...</p><div class="bar"><i id="ocrBar"></i></div>`, null, () => { stop = true; });
+  openSheet(`<h3>Reading the label</h3>${noCode ? '<p class="sm"><b>No square code found in that photo.</b> It may be blurred or cut off. Retake it, or let the app read the printed text.</p>' : ""}<p class="muted sm" id="ocrMsg">Loading the text reader (first time only)...</p><div class="bar"><i id="ocrBar"></i></div>
+    <button class="btn" type="button" id="ocrSkip">Skip: type the part number</button>`, null, () => { stop = true; });
+  $("#ocrSkip").onclick = () => { stop = true; $("#sheet").close(); setTimeout(() => damagedSheet(), 60); };
   const step = (msg, f) => { const m = $("#ocrMsg"); if (m) { m.textContent = msg; $("#ocrBar").style.width = Math.round(f * 100) + "%"; } };
   const parts = [];
   try {
@@ -557,7 +618,7 @@ function ocrPicks(info) {
 function ocrSheet(info, text) {
   openSheet(`<h3>Which part is this?</h3>
     <p class="muted sm">This is what the photo seems to say. Check the part before you add it; text on a bag is easy to misread.</p>
-    <div class="photo-pick"><input class="field mono" id="ocrQ" value="${esc(info.results[0]?.mpn || info.queries[0] || "")}" placeholder="Part number" autocapitalize="characters" autocomplete="off" spellcheck="false" style="flex:1"><button class="btn sm" type="button" id="ocrGo">Search DigiKey</button></div>
+    <div class="photo-pick"><input class="field mono" id="ocrQ" aria-label="Part number to search" value="${esc(info.results[0]?.mpn || info.queries[0] || "")}" placeholder="Part number" autocapitalize="characters" autocomplete="off" spellcheck="false" style="flex:1"><button class="btn sm" type="button" id="ocrGo">Search DigiKey</button></div>
     <div class="picks" id="ocrList">${ocrPicks(info)}</div>
     <label>Quantity<input class="field" name="qty" type="number" inputmode="numeric" min="1" required value="${esc(info.qty || "")}" placeholder="1"></label>
     <div class="grid2"><label>Lot code (optional)<input class="field" name="lot" value="${esc(info.lot || "")}" autocomplete="off"></label><label>Date code (optional)<input class="field" name="dc" value="${esc(info.date_code || "")}" autocomplete="off"></label></div>
@@ -605,7 +666,7 @@ async function loadHome() {
       : `<div class="list"><div class="empty-state">Nothing scanned yet. Set a bin and scan your first bag.</div></div>`;
     $("#homeBody").innerHTML = out;
     $("#homeBody").querySelectorAll("[data-place]").forEach(b => b.onclick = () => { const d = b.closest("[data-s]"); placeSheet(+d.dataset.s, d.dataset.n, d.dataset.note); });
-  } catch (e) { $("#homeBody").innerHTML = `<div class="card">Could not load: ${esc(e.message)}</div>`; }
+  } catch (e) { showFail($("#homeBody"), e, loadHome, "Could not load"); }
 }
 function placeSheet(id, name, note) {
   openSheet(`<h3>Where is <span class="mono">${esc(name)}</span> now?</h3>
@@ -627,7 +688,7 @@ const hl = (text, q) => {  // highlight what was searched for, in what is shown
   const t = esc(text ?? ""), words = q.split(/\s+/).filter(w => w.length > 1 && !/^(amp|lt|gt|quot|39)$/i.test(w)).map(w => esc(w).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   return words.length ? t.replace(new RegExp("(" + words.join("|") + ")", "gi"), "<mark>$1</mark>") : t;
 };
-let found = { rows: [], q: "", cat: 0, stock: false, sort: "rel" }, findSeq = 0;
+let found = { rows: [], more: false, q: "", cat: 0, stock: false, sort: "rel" }, findSeq = 0;
 const SKEL_ROWS = n => `<div class="list">${'<div class="row"><div class="thumb empty sk"></div><div class="body"><div class="sk" style="width:55%"></div><div class="sk" style="width:80%;margin-top:8px"></div></div></div>'.repeat(n)}</div>`;
 function foundRow(r, q) {
   const lines = r.where, note = lines.find(w => w.note);
@@ -644,23 +705,25 @@ function renderFound(box) {
   if (f.sort === "stock") rows = rows.slice().sort((a, b) => b.total - a.total);
   const none = f.rows.length
     ? `<div class="list"><div class="empty-state">No results with these filters.<div style="margin-top:12px"><button class="btn sm" type="button" id="fReset">Clear filters</button></div></div></div>`
-    : `<div class="list"><div class="empty-state">Nothing matches "${esc(f.q)}". Try fewer words, or part of the part number.<div style="margin-top:12px"><button class="btn sm" type="button" id="addFromFind">Add "${esc(f.q)}" as a new part</button></div></div></div>`;
+    : `<div class="list"><div class="empty-state">Nothing matches "${esc(f.q)}". Try fewer words, or part of the part number.<div style="margin-top:12px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap"><button class="btn sm" type="button" id="clrQ">Clear search</button><button class="btn quiet sm" type="button" id="addFromFind">Not in the list? Add "${esc(f.q)}"</button></div></div></div>`;
   box.innerHTML = `<div class="resbar"><div><b>${rows.length}</b> ${rows.length === 1 ? "result" : "results"} <span class="muted">for "${esc(f.q)}"</span></div>
     ${f.rows.length ? `<div class="resctl"><label class="tog"><input type="checkbox" id="fStock" ${f.stock ? "checked" : ""}><span>In stock</span></label>
     <select id="fSort" class="field sm" aria-label="Sort results"><option value="rel">Best match</option><option value="name" ${f.sort === "name" ? "selected" : ""}>Name</option><option value="stock" ${f.sort === "stock" ? "selected" : ""}>Most stock</option></select></div>` : ""}</div>
     ${byCat.size > 1 ? `<div class="chips tight"><button type="button" class="chip ${f.cat ? "" : "on"}" data-fc="0">All <small>${f.rows.length}</small></button>${[...byCat].map(([id, c]) => `<button type="button" class="chip ${f.cat === id ? "on" : ""}" data-fc="${id}">${esc(c.name)} <small>${c.n}</small></button>`).join("")}</div>` : ""}
-    ${rows.length ? `<div class="list">${rows.map(r => foundRow(r, f.q)).join("")}</div>` : none}`;
+    ${rows.length ? `<div class="list">${rows.map(r => foundRow(r, f.q)).join("")}</div>` : none}
+    ${f.more ? `<p class="muted sm capnote">Showing the first ${f.limit || f.rows.length} matches. There are more: add a word or part of the part number to narrow it down.</p>` : ""}`;
   box.querySelectorAll("[data-fc]").forEach(b => b.onclick = () => { found.cat = +b.dataset.fc; renderFound(box); });
   const st = $("#fStock"); if (st) st.onchange = () => { found.stock = st.checked; renderFound(box); };
   const so = $("#fSort"); if (so) so.onchange = () => { found.sort = so.value; renderFound(box); };
   const rs = $("#fReset"); if (rs) rs.onclick = () => { found.cat = 0; found.stock = false; renderFound(box); };
   const af = $("#addFromFind"); if (af) af.onclick = () => handSheet(f.q);
+  const cq = $("#clrQ"); if (cq) cq.onclick = () => { $("#q").value = ""; runFind(); $("#q").focus(); };
 }
 async function renderBrowse(box) {
   const seq = ++findSeq;
   box.innerHTML = `<div class="tiles">${'<div class="ctile"><div class="sk" style="width:45%;height:34px"></div><div class="sk" style="width:70%;margin-top:14px"></div></div>'.repeat(4)}</div>`;
   let rows = [], total = 0;
-  try { if (!state.cats.length) await loadCats(); const r = await api("/api/browse?sort=newest"); rows = r.parts; total = r.total; } catch (e) { if (!state.cats.length) { box.innerHTML = `<div class="card">${esc(e.message)}</div>`; return; } }
+  try { if (!state.cats.length) await loadCats(); const r = await api("/api/browse?sort=newest"); rows = r.parts; total = r.total; } catch (e) { if (!state.cats.length) { showFail(box, e, () => renderBrowse(box)); return; } }
   if (seq !== findSeq || $("#q").value.trim()) return;  // the box changed while this loaded
   const kids = treeKids(), roots = kids.get(0) || [];
   $("#findSub").textContent = roots.length ? `${total || state.cats.reduce((n, c) => n + (c.parent ? 0 : c.count), 0)} parts in ${roots.length} ${roots.length === 1 ? "category" : "categories"}` : "";
@@ -688,23 +751,28 @@ async function renderBrowse(box) {
 async function runFind() {
   const q = $("#q").value.trim(), box = $("#res"), seq = ++findSeq;
   $("#qClear").hidden = !q;
+  if (state.view === "find") {  // the search lives in the address, so Back and reload keep it
+    const h = q ? "#find?q=" + encodeURIComponent(q) : "#find";
+    if (location.hash !== h) { history.replaceState(null, "", h); state.key = "find:" + q; }
+  }
   if (!q) return renderBrowse(box);
   $("#findSub").textContent = "";
   box.innerHTML = SKEL_ROWS(3);
   try {
-    const rows = await api("/api/find?q=" + encodeURIComponent(q));
+    const r = await api("/api/find?meta=1&q=" + encodeURIComponent(q)), rows = Array.isArray(r) ? r : r.results || r.rows || [];
     if (seq !== findSeq) return;  // a newer search is under way
-    found = { rows, q, cat: 0, stock: false, sort: "rel" }; renderFound(box);
-  } catch (e) { if (seq === findSeq) box.innerHTML = `<div class="card">${esc(e.message)}</div>`; }
+    found = { rows, more: Array.isArray(r) ? rows.length >= 20 : !!r.more, limit: r.limit || rows.length, q, cat: 0, stock: false, sort: "rel" }; renderFound(box);
+  } catch (e) { if (seq === findSeq) showFail(box, e, runFind); }
 }
 $("#qClear").onclick = () => { $("#q").value = ""; runFind(); $("#q").focus(); };
 $("#q").onkeydown = e => { if (e.key === "Escape" && $("#q").value) { $("#q").value = ""; runFind(); } };
 $("#q").oninput = () => { clearTimeout(ft); ft = setTimeout(runFind, 250); };
-$("#homeQ").onkeydown = e => { if (e.key === "Enter" && e.target.value.trim()) { $("#q").value = e.target.value.trim(); location.hash = "#find"; } };
+$("#homeQ").onkeydown = e => { if (e.key === "Enter" && e.target.value.trim()) { $("#q").value = e.target.value.trim(); location.hash = "#find?q=" + encodeURIComponent($("#q").value); } };
 /* the 3D chip on the home panel: loaded after first paint, only where WebGL exists; a drawing stands in until then */
 let hero = null;
 async function mountHero() {
   const c = $("#heroCanvas"); if (!c || hero) return;
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches || navigator.connection?.saveData) return;  // the 550 KB chip is for people who want it; the drawing stays
   let gl = false; try { gl = !!document.createElement("canvas").getContext("webgl2"); } catch { /* no WebGL */ }
   if (!gl) return;
   hero = "loading";
@@ -783,10 +851,11 @@ document.addEventListener("click", e => {
 });
 /* ---------- previews: hover on a computer, tap the picture on a phone ---------- */
 const HOVER = matchMedia("(hover: hover) and (pointer: fine)").matches;
-const peekCache = new Map();
+const peekCache = new Map();  // stock changes while the page is open, so a preview is reused for 30 s only
 async function peekData(kind, id) {
-  const k = kind + id; if (!peekCache.has(k)) peekCache.set(k, api(`/api/peek/${kind}/${id}`));
-  try { return await peekCache.get(k); } catch (e) { peekCache.delete(k); throw e; }
+  const k = kind + id, hit = peekCache.get(k);
+  if (!hit || Date.now() - hit.t > 30000) peekCache.set(k, { t: Date.now(), p: api(`/api/peek/${kind}/${id}`) });
+  try { return await peekCache.get(k).p; } catch (e) { peekCache.delete(k); throw e; }
 }
 function peekPartHtml(d) {
   return `<div class="peek">${d.image ? `<img class="peek-img" src="${esc(d.image)}" alt="">` : ""}
@@ -861,30 +930,31 @@ function natCmp(a, b) {  // '4.7 uF' < '22 uF' < '100 uF'
 }
 let catData = null;
 async function loadCat(id) {
-  if (!state.cats.length) await loadCats();
-  const c = state.cats.find(x => x.id === id), top = $("#catTop");
+  const top = $("#catTop");
+  try { if (!state.cats.length) await loadCats(); } catch (e) { showFail(top, e, () => loadCat(id)); $("#catRes").innerHTML = ""; return; }
+  const c = state.cats.find(x => x.id === id);
   if (!c) { top.innerHTML = '<div class="card">That category no longer exists.</div>'; $("#catRes").innerHTML = ""; return; }
   Object.assign(state.cat, { page: 1, per: state.cat.per || 25, tsort: state.cat.tsort || null, fq: state.cat.fq || {}, stock: !!state.cat.stock });
   const kids = catKids(id);
   top.innerHTML = `<div class="crumbs" style="margin-top:6px">${crumbs(c)}</div>
     <div class="findhead"><h1 style="font-size:28px">${esc(c.name)}</h1><span class="muted sm" id="catCount"></span></div>
     ${kids.length ? `<div class="chips">${kids.map(k => `<a class="chip" href="#cat/${k.id}">${esc(k.name)} <small>${k.count}</small></a>`).join("")}</div>` : ""}
-    <div class="controls cc"><input id="catQ" class="field" type="search" placeholder="Search within ${esc(c.name)}" value="${esc(state.cat.q)}" autocomplete="off">
+    <div class="controls cc"><input id="catQ" class="field" type="search" aria-label="Search within ${esc(c.name)}" placeholder="Search within ${esc(c.name)}" value="${esc(state.cat.q)}" autocomplete="off">
     <label class="tog"><input type="checkbox" id="catStock" ${state.cat.stock ? "checked" : ""}><span>In stock</span></label></div>`;
   let dt; $("#catQ").oninput = e => { clearTimeout(dt); dt = setTimeout(() => { state.cat.q = e.target.value.trim(); loadCatResults(); }, 250); };
-  $("#catStock").onchange = e => { state.cat.stock = e.target.checked; state.cat.page = 1; renderTable(); };
+  $("#catStock").onchange = e => { state.cat.stock = e.target.checked; state.cat.page = 1; loadCatResults(); };
   loadCatResults();
 }
 async function loadCatResults() {
   const box = $("#catRes"), c = state.cat;
-  const qs = new URLSearchParams({ category: c.id, q: c.q, sort: "newest", wide: "1" }); Object.entries(c.f).forEach(([n, vs]) => vs.forEach(v => qs.append("f", n + "::" + v)));
+  const qs = new URLSearchParams({ category: c.id, q: c.q, sort: "newest", wide: "1" }); if (c.stock) qs.set("in_stock", "1");  // counts in the filters follow the toggle Object.entries(c.f).forEach(([n, vs]) => vs.forEach(v => qs.append("f", n + "::" + v)));
   if (!box.firstChild) box.innerHTML = SKEL_ROWS(3);
   try {
     catData = await api("/api/browse?" + qs); c.page = 1;
     const cat = state.cats.find(x => x.id === c.id);
     box.innerHTML = (cat && cat.name === "Unsorted" ? organiseBanner() : "") + `<div id="fBox"></div><div id="tBox"></div>`;
     renderFilters(); renderTable(); wireOrganise(box);
-  } catch (e) { box.innerHTML = `<div class="card">${esc(e.message)}</div>`; }
+  } catch (e) { showFail(box, e, loadCatResults); }
 }
 function renderFilters() {
   const r = catData, c = state.cat, box = $("#fBox"); if (!box) return;
@@ -911,9 +981,11 @@ function catRows() {
   const c = state.cat; let rows = catData.parts.filter(p => !c.stock || p.total > 0);
   if (c.tsort) {
     const { k, dir } = c.tsort, val = p => k === "__name" ? p.name : k === "__stock" ? p.total : (p.cols[k] || "");
+    const num = p => p.num && typeof p.num[k] === "number" ? p.num[k] : null;  // 10 kOhms is 10000: sort by the value, not the text
     rows = rows.slice().sort((a, b) => {
       const x = val(a), y = val(b); if (k === "__stock") return (x - y) * dir;
       if (!x && y) return 1; if (x && !y) return -1;  // empty cells always last
+      const nx = num(a), ny = num(b); if (nx !== null && ny !== null) return (nx - ny) * dir;
       return natCmp(x, y) * dir;
     });
   }
@@ -948,7 +1020,7 @@ function renderTable() {
 async function loadPart(id) {
   const box = $("#partBody");
   box.innerHTML = `<button class="back" id="back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>Back</button><div class="card"><div class="sk" style="width:55%;height:22px"></div><div class="sk" style="width:80%;margin-top:12px"></div></div>`;
-  $("#back").onclick = goBack;
+  box.querySelector(".back").onclick = goBack;
   try {
     const d = await api("/api/part/" + id);
     const dk = d.suppliers.map(s => `<tr><td>DigiKey ${esc(s.variant || "")}</td><td class="mono">${safeUrl(s.link) ? `<a href="${esc(s.link)}" target="_blank" rel="noopener noreferrer">${esc(s.sku)}</a>` : esc(s.sku)}</td></tr>`).join("");
@@ -967,7 +1039,7 @@ async function loadPart(id) {
         <div class="rowacts"><button class="btn sm" data-place="${s.stock_id}" data-n="${esc(d.name)}" data-note="${esc(s.note)}">Move or edit note</button><button class="btn sm" data-printstock="${s.stock_id}">Print item label</button></div></div>`).join("") : '<div class="empty-state">No stock on hand.</div>'}</div>
      ${d.manufacturers.length || dk ? `<h2>Part details</h2><div class="list"><table class="kv">${d.manufacturers.map(m => `<tr><td>Manufacturer</td><td>${esc(m.name)}</td></tr><tr><td>Manufacturer part no.</td><td class="mono">${esc(m.mpn)}</td></tr>`).join("")}${dk}</table></div>` : ""}
      ${d.params.length ? `<h2>Specifications <small>${d.params.length}</small></h2><div class="list"><table class="kv">${d.params.map(x => `<tr><td>${esc(x.name)}</td><td>${esc(x.value)}</td></tr>`).join("")}</table></div>` : ""}`;
-    $("#back").onclick = goBack;
+    box.querySelector(".back").onclick = goBack;
     $("#addOrder").onclick = () => orderSheet(id, d.name);
     $("#editPart").onclick = async () => {
       try { await loadCats(); } catch { /* the picker is optional */ }
@@ -986,15 +1058,18 @@ async function loadPart(id) {
       toast("Uploading photo..."); try { await uploadPhoto(id, f); toast("Photo saved"); loadPart(id); } catch (x) { toast(x.message); }
     };
     box.querySelectorAll("[data-printstock]").forEach(b => b.onclick = () => printSheet("stockitem", [+b.dataset.printstock], d.name));
-  } catch (e) { box.innerHTML = `<button class="back" id="back">Back</button><div class="card">Could not load this item: ${esc(e.message)}</div>`; $("#back").onclick = goBack; }
+  } catch (e) { showFail(box, e, () => loadPart(id), "Could not load this item"); box.insertAdjacentHTML("afterbegin", '<button class="back" id="back">Back</button>'); box.querySelector(".back").onclick = goBack; }
 }
-function goBack() { history.length > 1 ? history.back() : (location.hash = "#find"); }
+function goBack() {  // someone who arrived on this page from a QR code or a link has no in-app history: Back must not leave the app
+  if (state.navs > 1) return history.back();
+  location.hash = state.view === "loc" ? "#places" : state.view === "build" || state.view === "order" ? "#builds" : "#find";
+}
 
 /* ---------- a place: what is stored in a cabinet, drawer or bin ---------- */
 async function loadLoc(id) {
   const box = $("#locBody");
   box.innerHTML = `<button class="back" id="back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>Back</button><div class="card"><div class="sk" style="width:50%;height:22px"></div><div class="sk" style="width:80%;margin-top:12px"></div></div>`;
-  $("#back").onclick = goBack;
+  box.querySelector(".back").onclick = goBack;
   try {
     const d = await api("/api/location/" + id), n = d.parts.length;
     const crumbs = [...d.ancestors.map(a => `<a href="#loc/${a.id}">${esc(a.name)}</a>`), `<b>${esc(d.name)}</b>`].join('<span class="sep">/</span>');
@@ -1009,19 +1084,21 @@ async function loadLoc(id) {
           <div class="meta">${p.lines.filter(l => !l.here).slice(0, 2).map(l => tag(l.path.startsWith(d.path + "/") ? l.path.slice(d.path.length + 1) : l.path)).join("")}</div>
           ${p.lines.find(l => l.note) ? `<div class="note">${esc(p.lines.find(l => l.note).note)}</div>` : ""}</div><div class="qty">${esc(p.total)}<small>here</small></div></a>`).join("")}</div>`
         : `<div class="list"><div class="empty-state">Nothing is stored here yet.${d.children.length ? " Look inside the places above." : ""}</div></div>`}`;
-    $("#back").onclick = goBack;
+    box.querySelector(".back").onclick = goBack;
     $("#useBin").onclick = () => { setBin({ id: d.id, path: d.path }); location.hash = "#scan"; toast("Putting bags in " + d.name); };
     $("#printLoc").onclick = () => printSheet("stocklocation", [d.id], d.path);
     $("#addIn").onclick = () => addInsideSheet(d);
     const many = $("#printMany"); if (many) many.onclick = () => printManySheet(d);
     const mv = $("#mvRoom"); if (mv) mv.onclick = () => moveToRoomSheet(d.id, d.name, () => loadLoc(d.id));
-  } catch (e) { box.innerHTML = `<button class="back" id="back">Back</button><div class="card">Could not load this place: ${esc(e.message)}</div>`; $("#back").onclick = goBack; }
+  } catch (e) { showFail(box, e, () => loadLoc(id), "Could not load this place"); box.insertAdjacentHTML("afterbegin", '<button class="back" id="back">Back</button>'); box.querySelector(".back").onclick = goBack; }
 }
 
 /* print the labels for everything in a place in one go: one batch uses less tape than the same labels one by one */
 function printManySheet(d) {
   const stock = [...new Set(d.parts.flatMap(p => p.lines.map(l => l.stock_id)))], places = d.children.map(c => c.id);
+  const direct = d.parts.some(p => p.lines.some(l => l.here));  // is anything stored in this place itself, not only in the places inside it?
   const opts = [stock.length && ["items", `Every item here and below (${stock.length})`], places.length && ["places", `Each place inside (${places.length})`]].filter(Boolean);
+  if (places.length && !direct) opts.sort((a, b) => (b[0] === "places") - (a[0] === "places"));  // a cabinet of drawers: the drawers' labels first
   openSheet(`<h3>Print many labels</h3><p class="muted sm">${esc(d.path)}</p>
     <label>Which labels<select class="field" name="what">${opts.map(([v, t]) => `<option value="${v}">${esc(t)}</option>`).join("")}</select></label>
     <p class="muted sm">Labels printed together on the tape printer share one blank lead, so they waste less tape than printing one at a time. You cut them apart yourself if they come out as one strip.</p>
@@ -1043,17 +1120,19 @@ async function addToOrder(items, note = "", label = "") {
     const r = await api("/api/order/add", { items, note: note || null });
     if (r.failed.length) toast(r.failed[0].reason);
     if (r.added.length) {
-      toast(r.added.length === 1 && label ? `Added ${fmtN(r.added[0].qty)} x ${label} to the order list` : `Added ${r.added.length} ${r.added.length === 1 ? "part" : "parts"} to the order list`);
+      const inc = r.added.filter(a => a.increased);
+      toast(inc.length && r.added.length === 1 ? `${label || "That part"} was already on the list. Now ${fmtN(inc[0].total ?? inc[0].qty)}.`
+        : r.added.length === 1 && label ? `Added ${fmtN(r.added[0].qty)} x ${label} to the order list` : `Added ${r.added.length} ${r.added.length === 1 ? "part" : "parts"} to the order list` + (inc.length ? `, ${inc.length} already on it and increased` : ""));
       return r;
     }
-  } catch (e) { toast(e.message); }
+  } catch (e) { toast(e.status === 422 ? "Enter a quantity of 1 or more." : e.message); }
   return null;
 }
 async function loadBuilds() {
   const box = $("#buildsBody");
   box.innerHTML = `<div class="findhead"><h1>Builds</h1></div>${SKEL_ROWS(2)}`;
   let builds = [], order = { lines: [] };
-  try { [builds, order] = await Promise.all([api("/api/builds"), api("/api/order")]); } catch (e) { box.innerHTML = `<div class="findhead"><h1>Builds</h1></div><div class="card">${esc(e.message)}</div>`; return; }
+  try { [builds, order] = await Promise.all([api("/api/builds"), api("/api/order")]); } catch (e) { showFail(box, e, loadBuilds); box.insertAdjacentHTML("afterbegin", '<div class="findhead"><h1>Builds</h1></div>'); return; }
   const n = order.lines.length;
   box.innerHTML = `<div class="findhead"><h1>Builds</h1><span class="muted sm">${builds.length} ${builds.length === 1 ? "build" : "builds"}</span></div>
     <p class="muted sm" style="margin-bottom:12px">Upload a BOM (KiCad, Excel or Sheets) to see whether you have the parts to build it, and add what is missing to the next DigiKey order.</p>
@@ -1061,7 +1140,7 @@ async function loadBuilds() {
     <a class="ordercard" href="#order"><span><b>Next DigiKey order</b><small>${n ? `${n} ${n === 1 ? "part" : "parts"} waiting` : "Nothing on the list yet"}</small></span><span class="btn sm">${n ? "Open list" : "Open"}</span></a>
     <h2>Your builds <small>${builds.length}</small></h2>
     ${builds.length ? `<div class="list">${builds.map(b => `<a class="row frow" href="#build/${b.id}"><div class="body"><div class="name">${esc(b.name)}</div><div class="desc">${b.lines} ${b.lines === 1 ? "part" : "parts"} in the BOM</div></div>
-      <div class="qty">${b.missing ? `<span class="stchip s-short">${b.missing} short</span>` : `<span class="stchip s-ok">Can build ${esc(b.can_build)}</span>`}</div></a>`).join("")}</div>`
+      <div class="qty" style="display:grid;gap:4px;justify-items:end">${b.missing ? `<span class="stchip s-short">${b.missing} short</span>` : b.incomplete ? "" : `<span class="stchip s-ok">Can build ${esc(b.can_build)}</span>`}${b.incomplete ? `<span class="stchip s-inc">Incomplete: ${b.incomplete} left out</span>` : ""}</div></a>`).join("")}</div>`
       : `<div class="list"><div class="empty-state">No builds yet. Upload a BOM and name it, for example "Little Foot rev F".</div></div>`}`;
   $("#bomUp").onclick = () => { const inp = document.createElement("input"); inp.type = "file"; inp.accept = ".xlsx,.xlsm,.csv,.tsv,.txt"; inp.onchange = () => inp.files[0] && uploadBom(inp.files[0]); inp.click(); };
 }
@@ -1069,13 +1148,15 @@ async function uploadBom(file) {
   openSheet(`<h3>Reading the BOM</h3><p class="muted sm" id="bomMsg">Reading ${esc(file.name)} and matching it to your parts...</p><div class="bar"><i style="width:60%"></i></div>`, null, () => {});
   let r;
   try {
-    const res = await fetch("/api/builds/parse?filename=" + encodeURIComponent(file.name), { method: "POST", headers: { "X-Pin": state.pin, "Content-Type": "application/octet-stream" }, body: file });
-    const j = await res.json().catch(() => ({})); if (!res.ok) throw new Error(j.detail || "Could not read that file");
+    let res; try { res = await fetch("/api/builds/parse?filename=" + encodeURIComponent(file.name), { method: "POST", headers: { "X-Pin": state.pin, "Content-Type": "application/octet-stream" }, body: file }); } catch { throw new Error(NOCONN); }
+    const j = await res.json().catch(() => ({})); if (!res.ok) throw new Error(typeof j.detail === "string" ? j.detail : "Could not read that file. Use an Excel (.xlsx) or CSV file.");
     r = j;
-  } catch (e) { $("#sheet").close(); toast(e.message); return; }
+  } catch (e) { $("#sheet").close(); await new Promise(x => setTimeout(x, 60)); infoSheet("That file was not used", e.message + (/limit/i.test(e.message) && !/split/i.test(e.message) ? " Split the BOM into smaller files." : "")); return; }
   $("#sheet").close(); await new Promise(x => setTimeout(x, 60));
   bomSheet(r);
 }
+// a message that matters stays until it is read: a sheet with OK, not a toast
+function infoSheet(title, msg) { openSheet(`<h3>${esc(title)}</h3><p class="sm">${esc(msg)}</p>`, null, null, "OK"); $("#sheetForm [data-x]").className = "btn primary"; }
 function bomRow(l, i) {
   const id = l.mpn || l.value || l.dk_pn, refs = l.refs.slice(0, 4).join(", ") + (l.refs.length > 4 ? ` +${l.refs.length - 4}` : "");
   const head = `<div class="bh"><b>x${fmtN(l.qty)}</b><span class="mono">${esc(id)}</span><small>${esc(refs)}${l.footprint ? " " + esc(l.footprint) : ""}</small></div>`;
@@ -1084,28 +1165,37 @@ function bomRow(l, i) {
   const create = l.mpn || l.dk_pn || (l.value && /[A-Za-z]/.test(l.value) && /\d/.test(l.value) && l.value.length > 5);
   return `<div class="bl no" data-i="${i}">${head}<div class="bm warn"><span>Not in your inventory</span></div>
     <select class="field sm" name="sel${i}" aria-label="Part for ${esc(id)}"><option value="skip">Leave this line out</option>${l.candidates.map(c => `<option value="part:${c.id}">Use ${esc(c.name)}</option>`).join("")}${create ? `<option value="create" ${l.mpn || l.dk_pn ? "selected" : ""}>Create it from DigiKey: ${esc(l.mpn || l.dk_pn || l.value)}</option>` : ""}</select>
-    <input class="field sm" type="search" data-find="${i}" placeholder="Find a part of yours..." autocomplete="off"></div>`;
+    <input class="field sm" type="search" data-find="${i}" placeholder="Find a part of yours..." aria-label="Find a part of yours for this line" autocomplete="off"></div>`;
 }
-function bomSheet(r) {
-  const matched = r.lines.filter(l => l.part_id).length;
+function bomSheet(r, keep = {}) {
+  const matched = r.lines.filter(l => l.part_id).length, warns = r.warnings || [];
   openSheet(`<h3>Check the BOM</h3>
-    <label>Build name<input class="field" name="name" value="${esc(r.name)}" placeholder="Little Foot rev F" required autocomplete="off"></label>
+    ${keep.err ? `<p class="note warnnote" role="alert"><b>The build was not created.</b> ${esc(keep.err)}</p>` : ""}
+    ${warns.length ? `<div class="note warnnote"><b>Check this before you go on</b><ul>${warns.map(w => `<li>${esc(w)}</li>`).join("")}</ul></div>` : ""}
+    <label>Build name<input class="field" name="name" value="${esc(keep.name ?? r.name)}" placeholder="Little Foot rev F" required autocomplete="off"></label>
     <p class="muted sm"><b>${matched}</b> of ${r.lines.length} lines are parts you already have.${r.skipped ? ` ${r.skipped} do-not-populate ${r.skipped === 1 ? "row was" : "rows were"} left out.` : ""} For the rest, choose a part of yours, or create it from its part number.</p>
-    ${r.warnings.length ? `<p class="sm" style="color:var(--warn)">${r.warnings.map(esc).join("<br>")}</p>` : ""}
     <div class="bomlist">${r.lines.map(bomRow).join("")}</div>
-    <p class="sm muted" id="bomLeft"></p>
-    <button class="btn primary" type="submit">Create build</button>`,
+    <div class="note warnnote sm" id="bomLeft" hidden></div>
+    <button class="btn primary" type="submit" id="bomCreate">Create build</button>`,
     async f => {
+      const picks = [...document.querySelectorAll("#sheetForm select[name^=sel]")].map(x => [x.name, x.value, x.selectedOptions[0]?.text || ""]);  // kept if the name is taken
       const lines = r.lines.map((l, i) => {
         const v = f.get("sel" + i), base = { qty: l.qty, refs: l.refs, value: l.value, footprint: l.footprint, mpn: l.mpn || (l.dk_pn ? "" : l.value), dk_pn: l.dk_pn, maker: l.maker, desc: l.desc };
-        return v === "skip" ? { skip: true, qty: l.qty } : v === "create" ? { ...base, create: true } : { ...base, part_id: +v.slice(5) };
+        return v === "skip" ? { skip: true, qty: l.qty, refs: l.refs, value: l.value, mpn: l.mpn, dk_pn: l.dk_pn, name: idOf(l) } : v === "create" ? { ...base, create: true } : { ...base, part_id: +v.slice(5) };
       });
       toast("Creating the build...");
-      try { const b = await api("/api/builds", { name: f.get("name"), lines }); toast(`Created ${b.name}` + (b.created_parts.length ? `, with ${b.created_parts.length} new ${b.created_parts.length === 1 ? "part" : "parts"}` : "")); location.hash = "#build/" + b.id; }
-      catch (e) { toast(e.message); setTimeout(() => bomSheet({ ...r, name: f.get("name") }), 60); }
+      try { const b = await api("/api/builds", { name: f.get("name"), lines }); toast(`Created ${b.name}` + (b.created_parts.length ? `, with ${b.created_parts.length} new ${b.created_parts.length === 1 ? "part" : "parts"}` : "") + (b.incomplete ? `. Incomplete: ${b.incomplete} ${b.incomplete === 1 ? "line" : "lines"} left out.` : "")); location.hash = "#build/" + b.id; }
+      catch (e) { setTimeout(() => bomSheet(r, { name: f.get("name"), picks, err: e.message }), 60); }
     });
-  const left = () => { const n = [...document.querySelectorAll("#sheetForm select[name^=sel]")].filter(x => x.value === "skip").length; $("#bomLeft").textContent = n ? `${n} ${n === 1 ? "line is" : "lines are"} being left out of the build.` : ""; };
-  document.querySelectorAll("#sheetForm select[name^=sel]").forEach(x => x.onchange = left); left();
+  const idOf = l => l.mpn || l.value || l.dk_pn || "?";
+  const left = () => {  // lines left out must be impossible to miss: the build page will say incomplete too
+    const out = [...document.querySelectorAll("#sheetForm select[name^=sel]")].filter(x => x.value === "skip").map(x => r.lines[+x.name.slice(3)]), n = out.length, box = $("#bomLeft");
+    box.hidden = !n; $("#bomCreate").textContent = n ? `Create build, ${n} left out` : "Create build";
+    box.innerHTML = n ? `<b>Incomplete: ${n} ${n === 1 ? "line is" : "lines are"} left out of this build.</b> It will be marked incomplete, and "can build" will not count ${n === 1 ? "it" : "them"}.<br><span class="mono">${out.slice(0, 6).map(l => esc("x" + fmtN(l.qty) + " " + idOf(l))).join("<br>")}${n > 6 ? `<br>and ${n - 6} more` : ""}</span>` : "";
+  };
+  document.querySelectorAll("#sheetForm select[name^=sel]").forEach(x => x.onchange = left);
+  (keep.picks || []).forEach(([n, v, t]) => { const sel = $(`#sheetForm [name=${n}]`); if (!sel) return; if (![...sel.options].some(o => o.value === v)) sel.add(new Option(t, v), 1); sel.value = v; });
+  left();
   document.querySelectorAll("#sheetForm [data-find]").forEach(inp => inp.onkeydown = async e => {  // search your own parts for this line
     if (e.key !== "Enter") return; e.preventDefault();
     const sel = $(`#sheetForm [name=sel${inp.dataset.find}]`);
@@ -1118,30 +1208,34 @@ function bomSheet(r) {
 let buildN = {};
 async function loadBuild(id) {
   const box = $("#buildBody"), n = buildN[id] || 1;
-  box.innerHTML = `<button class="back" id="back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>Back</button>${SKEL_ROWS(3)}`; $("#back").onclick = goBack;
+  box.innerHTML = `<button class="back" id="back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>Back</button>${SKEL_ROWS(3)}`; box.querySelector(".back").onclick = goBack;
   try {
     const d = await api(`/api/builds/${id}?n=${n}`), short = d.lines.filter(l => l.status === "short");
+    const inc = d.incomplete || 0, skipped = d.skipped || [];
     box.innerHTML = `<button class="back" id="back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>Back</button>
       <div class="findhead"><h1 style="font-size:28px">${esc(d.name)}</h1><span class="muted sm">${d.lines.length} ${d.lines.length === 1 ? "part" : "parts"}</span></div>
-      <div class="stepline"><span>Boards to build</span><div class="stepper sm"><button class="btn sm" type="button" id="nMinus" aria-label="Fewer">&minus;</button><input class="field sm" id="nBoards" type="number" inputmode="numeric" min="1" value="${n}"><button class="btn sm" type="button" id="nPlus" aria-label="More">+</button></div></div>
-      <div class="sumcard ${d.complete ? "ok" : short.length ? "short" : "ordered"}"><b>${d.complete ? `You have the parts for ${n} ${n === 1 ? "board" : "boards"}` : short.length ? `Missing parts for ${n} ${n === 1 ? "board" : "boards"}` : "Covered once the order arrives"}</b>
-        <small>${d.complete ? `What is on hand makes up to ${d.can_build} ${d.can_build === 1 ? "board" : "boards"}.` : `${short.length} ${short.length === 1 ? "part is" : "parts are"} short${d.lines.some(l => l.status === "ordered") ? `, ${d.lines.filter(l => l.status === "ordered").length} already on an order` : ""}. What is on hand makes ${d.can_build} ${d.can_build === 1 ? "board" : "boards"}.`}</small>
+      <div class="stepline"><span>Boards to build</span><div class="stepper sm"><button class="btn sm" type="button" id="nMinus" aria-label="Fewer">&minus;</button><input class="field sm" id="nBoards" aria-label="Boards to build" type="number" inputmode="numeric" min="1" value="${n}"><button class="btn sm" type="button" id="nPlus" aria-label="More">+</button></div></div>
+      ${inc ? `<div class="note warnnote" role="note"><b>Incomplete: ${inc} ${inc === 1 ? "line was" : "lines were"} left out of this build.</b> The answers below only cover the lines listed. Check these by hand:
+        <ul class="skiplist">${skipped.map(s => `<li><b class="mono">x${fmtN(s.qty)}</b> ${esc(s.name || "unnamed line")}${(Array.isArray(s.refs) ? s.refs.join(", ") : s.refs) ? ` <small class="muted">${esc(Array.isArray(s.refs) ? s.refs.join(", ") : s.refs)}</small>` : ""}</li>`).join("")}</ul></div>` : ""}
+      <div class="sumcard ${d.complete && !inc ? "ok" : short.length ? "short" : "ordered"}"><b>${typeof d.verdict === "string" && d.verdict ? esc(d.verdict) : d.complete ? (inc ? `The ${d.lines.length === 1 ? "part" : "parts"} listed below ${d.lines.length === 1 ? "is" : "are"} on hand for ${n} ${n === 1 ? "board" : "boards"}` : `You have the parts for ${n} ${n === 1 ? "board" : "boards"}`) : short.length ? `Missing parts for ${n} ${n === 1 ? "board" : "boards"}` : "Covered once the order arrives"}</b>
+        <small>${d.complete || (inc && !short.length && !d.lines.some(l => l.status === "ordered")) ? `What is on hand makes up to ${d.can_build} ${d.can_build === 1 ? "board" : "boards"}.` : `${short.length} ${short.length === 1 ? "part is" : "parts are"} short${d.lines.some(l => l.status === "ordered") ? `, ${d.lines.filter(l => l.status === "ordered").length} already on an order` : ""}. What is on hand makes ${d.can_build} ${d.can_build === 1 ? "board" : "boards"}.`}</small>
+        <small class="muted">On hand, not reserved: another build may need the same parts.</small>
         ${short.length ? `<button class="btn primary" type="button" id="orderAll">Add ${short.length === 1 ? "the missing part" : `all ${short.length} missing parts`} to the order list</button>` : ""}</div>
       <div class="list">${d.lines.map(l => `<div class="row bline"><a href="#part/${l.part_id}" class="thumb-link">${img(l.thumbnail, l.name)}</a><div class="body"><div class="name"><a class="nm" href="#part/${l.part_id}">${esc(l.name)}</a></div>
         <div class="desc">${esc(l.refs || "")}${l.note ? ` ${esc(l.note)}` : ""}</div>
-        <div class="meta sm muted">need <b>${fmtN(l.need)}</b>, have <b>${fmtN(l.have)}</b>${l.on_order ? `, on order <b>${fmtN(l.on_order)}</b>` : ""}</div></div>
+        <div class="meta sm muted"><span>need <b>${fmtN(l.need)}</b>, have <b>${fmtN(l.have)}</b>${l.on_order ? `, on order <b>${fmtN(l.on_order)}</b>` : ""}</span></div></div>
         <div class="qty"><span class="stchip s-${l.status}">${l.status === "ok" ? "In stock" : l.status === "optional" ? "Optional" : l.status === "ordered" ? "On order" : `Short ${fmtN(l.short)}`}</span>
         ${l.status === "short" || l.status === "ordered" ? `<button class="btn sm" type="button" data-ord="${l.part_id}" data-q="${l.short}" data-n="${esc(l.name)}">Order ${fmtN(l.short || 1)}</button>` : ""}</div></div>`).join("")}</div>`;
-    $("#back").onclick = goBack;
+    box.querySelector(".back").onclick = goBack;
     const set = v => { buildN[id] = Math.max(1, Math.min(10000, Math.round(+v) || 1)); loadBuild(id); };
     $("#nMinus").onclick = () => set(n - 1); $("#nPlus").onclick = () => set(n + 1); $("#nBoards").onchange = e => set(e.target.value);
     const oa = $("#orderAll"); if (oa) oa.onclick = async () => { if (await addToOrder(short.map(l => ({ part_id: l.part_id, qty: Math.ceil(l.short) })), d.name)) loadBuild(id); };
     box.querySelectorAll("[data-ord]").forEach(b => b.onclick = async () => { if (await addToOrder([{ part_id: +b.dataset.ord, qty: Math.ceil(+b.dataset.q || 1) }], d.name, b.dataset.n)) loadBuild(id); });
-  } catch (e) { box.innerHTML = `<button class="back" id="back">Back</button><div class="card">Could not load this build: ${esc(e.message)}</div>`; $("#back").onclick = goBack; }
+  } catch (e) { showFail(box, e, () => loadBuild(id), "Could not load this build"); box.insertAdjacentHTML("afterbegin", '<button class="back" id="back">Back</button>'); box.querySelector(".back").onclick = goBack; }
 }
 async function loadOrder() {
   const box = $("#orderBody");
-  box.innerHTML = `<button class="back" id="back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>Back</button>${SKEL_ROWS(2)}`; $("#back").onclick = goBack;
+  box.innerHTML = `<button class="back" id="back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>Back</button>${SKEL_ROWS(2)}`; box.querySelector(".back").onclick = goBack;
   try {
     const d = await api("/api/order"), total = d.lines.reduce((n, l) => n + l.qty, 0);
     box.innerHTML = `<button class="back" id="back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>Back</button>
@@ -1154,25 +1248,30 @@ async function loadOrder() {
         <div class="actions2" style="margin-top:16px"><button class="btn" type="button" id="ordered">Mark as ordered</button></div>
         <p class="muted sm">When you have placed the order with DigiKey, mark it as ordered so the next part you add starts a new list.</p>`
       : `<div class="list"><div class="empty-state">Nothing on the list yet. Add a part from its page, or add what a build is missing.</div></div>`}`;
-    $("#back").onclick = goBack;
-    box.querySelectorAll("[data-q]").forEach(b => b.onclick = () => openSheet(`<h3>Quantity</h3><div class="stepper"><input class="field" name="q" type="number" inputmode="numeric" min="1" value="${esc(b.dataset.v)}" autofocus></div><button class="btn primary" type="submit">Save</button>`,
+    box.querySelector(".back").onclick = goBack;
+    box.querySelectorAll("[data-q]").forEach(b => b.onclick = () => openSheet(`<h3>Quantity</h3><div class="stepper"><input class="field" name="q" aria-label="Quantity" type="number" inputmode="numeric" min="1" value="${esc(b.dataset.v)}" autofocus></div><button class="btn primary" type="submit">Save</button>`,
       async f => { try { await api(`/api/order/line/${b.dataset.q}`, { qty: +f.get("q") }, true, "PATCH"); loadOrder(); } catch (e) { toast(e.message); } }));
-    box.querySelectorAll("[data-rm]").forEach(b => b.onclick = async () => { try { await api(`/api/order/line/${b.dataset.rm}`, null, true, "DELETE"); loadOrder(); } catch (e) { toast(e.message); } });
+    box.querySelectorAll("[data-rm]").forEach(b => b.onclick = async () => {
+      const l = d.lines.find(x => String(x.id) === b.dataset.rm);
+      try { await api(`/api/order/line/${b.dataset.rm}`, null, true, "DELETE"); } catch (e) { toast(e.message); return; }
+      loadOrder();
+      toast(`Removed ${l?.name || "the line"}`, l?.part_id ? { action: "Undo", onAction: async () => { try { await api("/api/order/add", { items: [{ part_id: l.part_id, qty: l.qty }], note: l.note || null }); loadOrder(); toast("Put back"); } catch (e) { toast(e.message); } } } : {});
+    });
     const od = $("#ordered"); if (od) od.onclick = () => openSheet(`<h3>Mark as ordered?</h3><p class="sm">Use this after you have placed the order with DigiKey. The list closes, and the next part you add starts a new one.</p><button class="btn primary" type="submit">Yes, it is ordered</button>`,
       async () => { try { await api("/api/order/issue", {}); toast("Order list closed"); loadOrder(); } catch (e) { toast(e.message); } });
-  } catch (e) { box.innerHTML = `<button class="back" id="back">Back</button><div class="card">Could not load the list: ${esc(e.message)}</div>`; $("#back").onclick = goBack; }
+  } catch (e) { showFail(box, e, loadOrder, "Could not load the list"); box.insertAdjacentHTML("afterbegin", '<button class="back" id="back">Back</button>'); box.querySelector(".back").onclick = goBack; }
 }
 
 /* ---------- router ---------- */
 function route() {
-  const h = location.hash.slice(1); let v = "home", arg = null;
+  const [h, hq] = location.hash.slice(1).split("?"), fq = new URLSearchParams(hq || "").get("q"); let v = "home", arg = null;
   if (h.startsWith("part/") && +h.slice(5)) { v = "part"; arg = +h.slice(5); }
   else if (h.startsWith("cat/") && +h.slice(4)) { v = "cat"; arg = +h.slice(4); }
   else if (h.startsWith("loc/") && +h.slice(4)) { v = "loc"; arg = +h.slice(4); }
   else if (h.startsWith("build/") && +h.slice(6)) { v = "build"; arg = +h.slice(6); }
   else if (["home", "scan", "find", "places", "builds", "order"].includes(h)) v = h;
-  const key = v + ":" + (arg ?? ""); if (key === state.key) return;
-  state.key = key; state.view = v; state.partId = arg; state.catId = arg; state.locId = arg;
+  const key = v + ":" + (arg ?? (v === "find" ? fq ?? "" : "")); if (key === state.key) return;
+  state.key = key; state.navs = (state.navs || 0) + 1; state.view = v; state.partId = arg; state.catId = arg; state.locId = arg;
   if (v === "cat" && state.cat.id !== arg) state.cat = { id: arg, q: "", sort: "relevance", f: {} };
   for (const n of ["home", "scan", "find", "places", "builds", "build", "order", "part", "cat", "loc"]) {
     const s = $("#v-" + n); s.hidden = n !== v; if (n === v) { s.classList.remove("in"); void s.offsetWidth; s.classList.add("in"); }
@@ -1183,7 +1282,7 @@ function route() {
   if (v === "find" || v === "cat") (state.cats.length ? Promise.resolve() : loadCats()).then(renderTrees).catch(() => {});
   if (v === "home") { loadHome(); setTimeout(mountHero, 250); }
   if (hero && typeof hero === "object") hero.setActive(v === "home");
-  if (v === "find") { runFind(); $("#q").focus({ preventScroll: true }); }
+  if (v === "find") { if (fq !== null) $("#q").value = fq; runFind(); $("#q").focus({ preventScroll: true }); }
   if (v === "part") loadPart(arg);
   if (v === "loc") loadLoc(arg);
   if (v === "places") loadPlaces();
@@ -1196,3 +1295,4 @@ function route() {
 addEventListener("hashchange", route);
 if (state.pin) setPin(state.pin);
 renderBin(); route();
+if ("serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => { /* works without it */ }));

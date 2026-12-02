@@ -5,12 +5,25 @@ import re
 from .notes import get_note
 
 LABEL_PREFIX = "INVSCAN:LOC:"
+MAX_SEGMENTS, MAX_NAME, MAX_PATH = 6, 100, 200  # one request may not create a deep or huge tree
+
+
+def check_path(path: str) -> list[str]:
+    """The names in a bin path, or ValueError (safe to show) when it is empty or absurdly big."""
+    if len(path or "") > MAX_PATH:
+        raise ValueError(f"That place name is too long (up to {MAX_PATH} characters in all).")
+    parts = [p.strip() for p in (path or "").split("/") if p.strip()]
+    if not parts:
+        raise ValueError("empty location path")
+    if len(parts) > MAX_SEGMENTS:
+        raise ValueError(f"Too many levels in that place (up to {MAX_SEGMENTS}: room, cabinet, drawer, bin ...).")
+    if any(len(p) > MAX_NAME for p in parts):
+        raise ValueError(f"A place name is too long (up to {MAX_NAME} characters).")
+    return parts
 
 
 def ensure_path(inv, path: str) -> int:
-    parts = [p.strip() for p in path.split("/") if p.strip()]
-    if not parts:
-        raise ValueError("empty location path")
+    parts = check_path(path)
     parent = None
     for i, name in enumerate(parts):
         found = [l for l in inv.list("stock/location/", search=name, limit=200)
@@ -99,13 +112,24 @@ def add_room(inv, location_id: int, room: str) -> dict:
         # the top level is already "127" for Room 127: it is the room, so rename it instead of nesting it in a copy
         existing = [l for l in inv.list("stock/location/", search=room, limit=50)
                     if l["name"].lower() == room.lower() and not l["parent"] and l["pk"] != root["pk"]]
-        if existing:  # a real "Room 127" already exists: move this tree's children into it, then drop the empty copy
-            for child in inv.list("stock/location/", parent=root["pk"], limit=500):
-                inv.patch(f"stock/location/{child['pk']}/", parent=existing[0]["pk"])
+        if existing:  # a real "Room 127" already exists: move everything in this tree into it, then drop the empty copy
+            keep = existing[0]["pk"]
             try:
-                inv._req("DELETE", f"stock/location/{root['pk']}/", json={"delete_stock_items": False, "delete_sub_locations": False})
-            except RuntimeError:
-                pass  # it holds stock itself; leave it rather than risk anything
+                for child in inv.list("stock/location/", parent=root["pk"], limit=500):
+                    inv.patch(f"stock/location/{child['pk']}/", parent=keep)
+                for item in inv.list("stock/", location=root["pk"], cascade="false", limit=1000):  # stock lying directly in the copy
+                    inv.post("stock/transfer/", items=[{"pk": item["pk"], "quantity": item["quantity"]}], location=keep,
+                              notes="Moved with scanner (rooms merged)")
+            except RuntimeError as e:
+                raise ValueError(f"Could not move everything out of '{root['name']}' into '{room}', so nothing was deleted or merged further.") from e
+            # delete only a copy that is now truly empty: deleting a location that still holds stock drops that stock's place
+            empty = (not inv.list("stock/location/", parent=root["pk"], limit=1)
+                     and not inv.list("stock/", location=root["pk"], cascade="false", limit=1))
+            if empty:
+                try:
+                    inv._req("DELETE", f"stock/location/{root['pk']}/", json={"delete_stock_items": False, "delete_sub_locations": False})
+                except RuntimeError:
+                    pass  # leave the empty copy rather than risk anything
         else:
             inv.patch(f"stock/location/{root['pk']}/", name=room)
         return {"id": location_id, "path": inv.get(f"stock/location/{location_id}/")["pathstring"]}

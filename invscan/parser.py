@@ -5,7 +5,11 @@ from dataclasses import dataclass, field
 GLYPHS = {"␝": "\x1d", "␞": "\x1e", "␄": "\x04"}
 _PRINTED = {"<GS>": "\x1d", "<RS>": "\x1e", "<EOT>": "\x04"}  # some decoders print control characters like this
 _FIELD = re.compile(r"^(\d{0,2}[A-Z])(.*)$", re.S)
-DK_PN = re.compile(r"^(?=[^-]*\d|.*-.*\d)[A-Z0-9][A-Z0-9._/+%()\-]{2,}-ND$", re.I)  # 296-19733-5-ND, 2521-IS32CG5317EVK_KIT-ND, P15BQCT-ND
+DK_PN = re.compile(r"^(?=\D*\d)[A-Z0-9][A-Z0-9._/+%()\-]{2,60}-ND$", re.I)  # 296-19733-5-ND, 2521-IS32CG5317EVK_KIT-ND, P15BQCT-ND
+
+
+MAX_SCAN_CHARS = 5000  # a real ECIA label is a few hundred characters
+NOT_A_LABEL = "This is not a DigiKey, Mouser or NXP bag label."
 
 
 class ScanError(ValueError):
@@ -46,7 +50,7 @@ def _is_nxp(fields: dict[str, str]) -> bool:
 def _nxp_scan(fields: dict[str, str]) -> Scan:
     mpn = fields.get("30P", "")
     if not mpn:
-        raise ScanError("no part type (30P) in NXP label")
+        raise ScanError("This NXP label has no part type. Try the photo again or type the part number.")
     q = fields.get("Q", "")
     return Scan(mpn=mpn, vendor="nxp", manufacturer="NXP", qty=int(q) if q.isdigit() else None,
                 order_code=fields.get("1P", "").replace(" ", ""), puid=fields.get("33T", ""),
@@ -54,6 +58,8 @@ def _nxp_scan(fields: dict[str, str]) -> Scan:
 
 
 def parse_scan(raw: str) -> Scan:
+    if len(raw or "") > MAX_SCAN_CHARS:
+        raise ScanError("That code is too long to be a bag label.")
     for g, c in GLYPHS.items():
         raw = raw.replace(g, c)
     for g, c in _PRINTED.items():
@@ -66,7 +72,7 @@ def parse_scan(raw: str) -> Scan:
         if raw.startswith("06"):
             raw = raw[2:]
     elif "\x1d" not in raw and not re.match(r"^\d{0,2}[A-Z]", raw):
-        raise ScanError("not an ECIA label")
+        raise ScanError(NOT_A_LABEL)
 
     fields: dict[str, str] = {}
     for part in raw.split("\x1d"):
@@ -76,14 +82,14 @@ def parse_scan(raw: str) -> Scan:
         if m:
             fields.setdefault(m.group(1), m.group(2).strip("\x00").strip())
     if not fields:
-        raise ScanError("no fields found")
+        raise ScanError(NOT_A_LABEL)
 
     mpn = fields.get("1P", "")
     if _is_nxp(fields):  # the part number is the type (30P); 1P is NXP's own order code
         return _nxp_scan(fields)
     vendor = "mouser" if ("14K" in fields or ("1V" in fields and not mpn)) else ("digikey" if ("12Z" in fields or "30P" in fields or "13Z" in fields) else "")
     if not mpn and vendor != "mouser":
-        raise ScanError("no manufacturer part number (1P) in scan")
+        raise ScanError(NOT_A_LABEL + " It has no manufacturer part number.")
     q = fields.get("Q", "")
     cust = fields.get("P", "")
     sku = fields.get("30P") or None

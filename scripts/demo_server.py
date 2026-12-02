@@ -110,12 +110,12 @@ def categories():
 
 
 @app.get("/api/browse")
-def browse(category: int | None = None, q: str = "", sort: str = "", wide: bool = False, f: list[str] = Query(default=[])):
+def browse(category: int | None = None, q: str = "", sort: str = "", wide: bool = False, in_stock: int = 0, f: list[str] = Query(default=[])):
     sel: dict[str, list[str]] = {}
     for item in f:
         n, _, v = item.partition("::")
         sel.setdefault(n, []).append(v)
-    rows = [row(p) for p, v in PARTS.items() if (not category or under(v[2], category)) and (not q or q.lower() in v[0].lower() + v[1].lower())]
+    rows = [row(p) for p, v in PARTS.items() if (not category or under(v[2], category)) and (not q or q.lower() in v[0].lower() + v[1].lower()) and (not in_stock or total(p) > 0)]
     specs_of = lambda r: {s["name"]: s["value"] for s in PARTS[r["id"]][4] and [{"name": a, "value": b} for a, b in PARTS[r["id"]][4]]}
     ok = lambda r, skip=None: all(specs_of(r).get(n) in vs for n, vs in sel.items() if vs and n != skip)
     kept = [r for r in rows if ok(r)]
@@ -124,8 +124,13 @@ def browse(category: int | None = None, q: str = "", sort: str = "", wide: bool 
         for n in specs_of(r):
             cover[n] = cover.get(n, 0) + 1
     columns = [n for n, _ in sorted(cover.items(), key=lambda kv: (-kv[1], kv[0]))][:5]
+    def si(t):  # "4.7 kOhms" -> 4700, "100nF" -> 1e-7: the number the real API sends in num{}
+        import re
+        m = re.match(r"\s*([\d.]+)\s*([pnuµmkM]?)", t or "")
+        return float(m.group(1)) * {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "k": 1e3, "M": 1e6}.get(m.group(2), 1) if m else None
     for r in kept:
         r["cols"] = {n: specs_of(r).get(n, "") for n in columns}
+        r["num"] = {n: v for n in columns if (v := si(r["cols"][n])) is not None}
     key = {"name": lambda r: r["name"].lower(), "stock": lambda r: -r["total"], "newest": lambda r: r["created"]}.get(sort)
     key and kept.sort(key=key, reverse=sort == "newest")
     facets = []
@@ -140,10 +145,11 @@ def browse(category: int | None = None, q: str = "", sort: str = "", wide: bool 
 
 
 @app.get("/api/find")
-def find(q: str):
+def find(q: str, meta: int = 0):
     words = q.lower().split()
     hay = lambda p: (PARTS[p][0] + " " + PARTS[p][1] + " " + " ".join(n for _, _, n in PARTS[p][5])).lower()  # names, descriptions and location notes
-    return [{**row(p), "where": where(p)} for p in PARTS if p != 8 and all(w in hay(p) for w in words)]
+    rows = [{**row(p), "where": where(p)} for p in PARTS if p != 8 and all(w in hay(p) for w in words)]
+    return {"results": rows, "more": False, "limit": 20} if meta else rows
 
 
 @app.get("/api/part/{pk}")
@@ -213,13 +219,14 @@ def printing(model: str | None = None, ids: str | None = None):
     t = {m: [{"id": i, "name": f"invscan {n} Label (62x30)", "size": "62x30 mm"}] + ([{"id": i + 1, "name": f"invscan Tape {n} (24mm)", "size": "75x16 mm"}] if m != "stocklocation" else [])
          for i, m, n in ((1, "stocklocation", "Place"), (3, "stockitem", "Stock"), (5, "part", "Part"))}
     return {"templates": t, "printers": [{"id": "m1", "name": "Brother QL-720NW", "ok": True, "error": ""},
-                                         *([{"id": "tape", "name": "Tape printer (24 mm)", "ok": True, "error": ""}] if model in ("part", "stockitem") and (ids or "").startswith("5") else [])]}
+                                         *([{"id": "tape", "name": "Tape printer (24 mm)", "ok": True, "error": ""}] if model in ("part", "stockitem") and (ids or "") and all(i in ("5", "6") for i in (ids or "").split(",")) else [])]}
 
 
 # ---------- builds and the order list (sample data) ----------
 BUILD_BOM = {101: ("Little Foot rev F", [(1, 1, "U1"), (4, 4, "R1-R4"), (7, 2, "D1, D2"), (6, 6, "C1-C6"), (3, 1, "U2"), (9, 1, "PS1")]),
              102: ("Hover Toy rev B", [(4, 2, "R1, R2"), (7, 1, "D1")])}
 ON_ORDER = {3: 20}
+SKIPPED_LINES = {102: [{"name": "10k", "qty": 4, "refs": ["R3", "R4", "R5", "R6"]}, {"name": "100nF", "qty": 3, "refs": ["C1", "C2", "C3"]}, {"name": "Conn_01x04", "qty": 1, "refs": ["J1"]}]}
 ORDER = [{"id": 1, "sku": "P15BQCT-ND", "mpn": "ERA-8AHD150V", "part_id": 4, "name": "ERA-8AHD150V", "qty": 25.0, "note": "Little Foot rev F"},
          {"id": 2, "sku": "493-RL81C221MDN1KXCT-ND", "mpn": "RL81C221MDN1KX", "part_id": 6, "name": "RL81C221MDN1KX", "qty": 12.0, "note": "Little Foot rev F, Hover Toy"}]
 
@@ -237,13 +244,17 @@ def build_status(pk: int, n: int = 1):
     lines.sort(key=lambda l: ({"short": 0, "ordered": 1, "ok": 2}[l["status"]], l["name"]))
     can = min(int(l["have"] // l["per"]) for l in lines)
     miss = [l for l in lines if l["status"] != "ok"]
-    return {"id": pk, "name": name, "description": "", "n": n, "lines": lines, "can_build": can, "complete": not miss, "missing": len(miss),
-            "short": sum(1 for l in lines if l["status"] == "short")}
+    out = {"id": pk, "name": name, "description": "", "n": n, "lines": lines, "can_build": can, "complete": not miss and pk not in SKIPPED_LINES, "missing": len(miss),
+           "short": sum(1 for l in lines if l["status"] == "short")}
+    if pk in SKIPPED_LINES:  # a build made with lines left out remembers them
+        out["skipped"] = SKIPPED_LINES[pk]; out["incomplete"] = len(SKIPPED_LINES[pk])
+        out["verdict"] = "Incomplete: 3 lines are not tracked. The listed parts make %d boards." % can
+    return out
 
 
 @app.get("/api/builds")
 def builds():
-    return [{"id": k, "name": b["name"], "lines": len(b["lines"]), "can_build": b["can_build"], "missing": b["missing"]} for k in BUILD_BOM for b in [build_status(k)]]
+    return [{"id": k, "name": b["name"], "lines": len(b["lines"]), "can_build": b["can_build"], "missing": b["missing"], "incomplete": b.get("incomplete", 0)} for k in BUILD_BOM for b in [build_status(k)]]
 
 
 @app.get("/api/builds/{pk}")
@@ -258,7 +269,7 @@ async def builds_parse(request: Request, filename: str = ""):
     lines = [ln(2, 1, ["U1"], "", "MC9S08PA60AVLF", 1, "MC9S08PA60AVLF", "value"), ln(3, 4, ["R1", "R2", "R3", "R4"], "", "15", 4, "ERA-8AHD150V", "value"),
              {**ln(4, 3, ["C1", "C2", "C3"], "", "100nF"), "candidates": [{"id": 6, "name": "RL81C221MDN1KX", "description": ""}]},
              ln(5, 1, ["U3"], "TPS62130RGTR", "TPS62130"), ln(6, 2, ["J1", "J2"], "", "Conn_01x04")]
-    return {"lines": lines, "skipped": 1, "warnings": [], "name": "Little Foot rev G"}
+    return {"lines": lines, "skipped": 1, "warnings": ["2 rows have no part number and were not read: rows 7, 9.", "These headers were not understood: Supplier, Notes."], "name": "Little Foot rev G"}
 
 
 @app.get("/api/order")
@@ -270,6 +281,30 @@ def order_get():
 def order_export(fmt: str = "xlsx"):
     rows = ["Quantity,Digi-Key Part Number,Manufacturer Part Number,Description,Customer Reference"] + [f"{int(l['qty'])},{l['sku']},{l['mpn']},{l['name']},{l['note']}" for l in ORDER]
     return Response("\n".join(rows), media_type="text/csv", headers={"Content-Disposition": 'attachment; filename="digikey-order.csv"'})
+
+
+@app.post("/api/order/add")
+async def order_add(request: Request):  # the demo order list really changes, so Undo on Remove can be tried
+    body = await request.json(); added = []
+    for it in body["items"]:
+        old = next((l for l in ORDER if l["part_id"] == it["part_id"]), None)
+        if old:
+            old["qty"] += it["qty"]; added.append({"part_id": it["part_id"], "qty": old["qty"], "increased": True})
+        else:
+            ORDER.append({"id": max([l["id"] for l in ORDER] + [0]) + 1, "sku": PARTS[it["part_id"]][0] + "-ND", "mpn": PARTS[it["part_id"]][0], "part_id": it["part_id"], "name": PARTS[it["part_id"]][0], "qty": float(it["qty"]), "note": body.get("note") or ""})
+            added.append({"part_id": it["part_id"], "qty": float(it["qty"]), "increased": False})
+    return {"added": added, "failed": []}
+
+
+@app.delete("/api/order/line/{pk}")
+def order_del(pk: int):
+    ORDER[:] = [l for l in ORDER if l["id"] != pk]
+    return {"ok": True}
+
+
+@app.get("/sw.js")
+def service_worker():  # at the root so it can control the whole app
+    return Response((ROOT / "public" / "sw.js").read_text(), media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 @app.post("/api/{rest:path}")

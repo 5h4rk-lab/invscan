@@ -1,26 +1,31 @@
+import base64
+import hashlib
 import hmac
 import html
 import io
+import logging
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
 import segno
-from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import Body, Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .bom import BomError, build_status, create_build, list_builds, match_lines, parse_bom
-from .browse import browse as browse_parts, param_index
+from .browse import browse as browse_parts, expand_query, param_index
 from .browse import invalidate as invalidate_index
 from .categories import list_categories
 from .client import InvenTree
 from .digikey import DigiKey
 from .mouser import MOUSER_PN, Mouser, mpn_from_pn
-from .ingest import add_manual, elsewhere, find_part, ingest
-from .locations import LABEL_PREFIX, add_room, ensure_path, has_room, location_contents, parse_label, place_path
+from .ingest import MAX_QTY, add_manual, elsewhere, find_part, ingest
+from .locations import LABEL_PREFIX, add_room, ensure_path, check_path, has_room, location_contents, parse_label, place_path
 from .notes import get_note, set_note
 from .ocr import extract, find_parts
 from .orders import OrderError, add_items, export_file, list_lines, mark_ordered, remove_line, set_quantity
@@ -31,7 +36,36 @@ from .printing import MODELS, plan_print, printers, run_print, tape_allowed, tem
 
 ROOT = Path(__file__).resolve().parent.parent
 PUBLIC = ROOT / "public"
-app = FastAPI(title="invscan")
+log = logging.getLogger("invscan")
+app = FastAPI(title="invscan", docs_url=None, redoc_url=None, openapi_url=None)  # the API map is for the developer, not the open web
+MAX_JSON_BYTES, MAX_UPLOAD_BYTES = 256_000, 4_000_000
+SECURITY_HEADERS = {"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"}
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    """Headers on every response, and a size limit on JSON bodies (a 100 KB 'label' is not a label)."""
+    try:
+        size = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        size = 0
+    if size > (MAX_JSON_BYTES if "json" in request.headers.get("content-type", "") else MAX_UPLOAD_BYTES + 1000):
+        resp = JSONResponse({"detail": "That request is too large."}, status_code=413)
+    else:
+        resp = await call_next(request)
+    for k, v in SECURITY_HEADERS.items():
+        resp.headers.setdefault(k, v)
+    return resp
+
+
+@app.exception_handler(RequestValidationError)
+async def bad_input(request: Request, exc: RequestValidationError):
+    """422 with one plain sentence: the page shows a string 'detail' and nothing else."""
+    e = exc.errors()[0] if exc.errors() else {}
+    where = ".".join(str(x) for x in e.get("loc", ()) if x not in ("body", "query", "path"))
+    return JSONResponse({"detail": f"{where}: {e.get('msg', 'invalid value')}" if where else e.get("msg", "invalid request")}, status_code=422)
+
+
 if PUBLIC.is_dir():  # on Vercel the CDN serves public/ and it is not bundled into the function
     app.mount("/static", StaticFiles(directory=PUBLIC), name="static")
 _inv, _dk, _mouser = None, None, None
@@ -55,13 +89,31 @@ def dk() -> DigiKey:
     return _dk
 
 
+# PIN guard. Per client address: 8 wrong PINs a minute locks that address (the right PIN too) until the minute passes.
+# Over all addresses: MAX_GLOBAL_FAILS wrong PINs a minute pauses PIN checks for everyone for the rest of the window, so
+# guessing from many addresses (or with forged headers) is capped even when the per-address count is useless. The lock is
+# short on purpose: a lab-wide lock-out ends within a minute. Each serverless instance counts on its own.
 _fails: dict[str, list[float]] = {}
+_global_fails: list[float] = []
+_fail_lock = threading.Lock()
 MAX_BAD_PINS, WINDOW = 8, 60.0
+MAX_GLOBAL_FAILS, MAX_TRACKED = 60, 2000
 
 
-def _client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for")
-    return fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "?")
+def _client_ip(request) -> str:
+    """The address the proxy saw. Vercel appends the real client address to X-Forwarded-For, so the LAST entry is the one a
+    client cannot forge; anything before it is whatever the client wrote."""
+    fwd = request.headers.get("x-forwarded-for") or ""
+    last = fwd.split(",")[-1].strip()
+    return (last or (request.client.host if request.client else "?"))[:64]
+
+
+def _prune(now: float) -> None:
+    for k in [k for k, v in _fails.items() if not v or now - v[-1] >= WINDOW]:
+        del _fails[k]
+    _global_fails[:] = [t for t in _global_fails if now - t < WINDOW]
+    for k in sorted(_fails, key=lambda k: _fails[k][-1])[:max(0, len(_fails) - MAX_TRACKED)]:
+        del _fails[k]  # a flood of made-up addresses cannot grow this table without bound
 
 
 def auth(request: Request, x_pin: str | None = Header(default=None),
@@ -74,46 +126,51 @@ def auth(request: Request, x_pin: str | None = Header(default=None),
         raise HTTPException(503, "Set SCAN_PIN (or INVSCAN_ALLOW_NO_PIN=1 for local development).")
     given = x_pin or pin_cookie or ""
     ip, now = _client_ip(request), time.time()
-    recent = [t for t in _fails.get(ip, []) if now - t < WINDOW]
-    if len(recent) >= MAX_BAD_PINS:
-        raise HTTPException(429, "Too many wrong PINs. Wait a minute and try again.")
-    if not hmac.compare_digest(given.encode(), pin.encode()):
-        if given:  # an empty PIN is just the page asking for one; only real guesses count
-            _fails[ip] = recent + [now]
-        raise HTTPException(401, "bad pin")
+    with _fail_lock:
+        _prune(now)
+        if len(_fails.get(ip, ())) >= MAX_BAD_PINS or len(_global_fails) >= MAX_GLOBAL_FAILS:
+            raise HTTPException(429, "Too many wrong PINs. Wait a minute and try again.")
+        if not hmac.compare_digest(given.encode(), pin.encode()):
+            if given:  # an empty PIN is just the page asking for one; only real guesses count
+                _fails.setdefault(ip, []).append(now)
+                _global_fails.append(now)
+            raise HTTPException(401, "bad pin")
+
+
+Qty = Field(ge=0, le=MAX_QTY, allow_inf_nan=False)  # 0 means "none given"; the real checks say what is wrong with it
 
 
 class ScanIn(BaseModel):
-    raw: str
+    raw: str = Field(max_length=5000)
     location_id: int | None = None
-    qty: int | None = None
-    note: str | None = None
-    mouser_pn: str | None = None  # Mouser's part number, read from the label's P/N barcode
+    qty: int | None = Field(default=None, ge=0, le=MAX_QTY)
+    note: str | None = Field(default=None, max_length=2000)
+    mouser_pn: str | None = Field(default=None, max_length=100)  # Mouser's part number, read from the label's P/N barcode
 
 
 class PathIn(BaseModel):
-    path: str | None = None
-    room: str | None = None
-    cabinet: str | None = None
-    drawer: str | None = None
-    bin: str | None = None
+    path: str | None = Field(default=None, max_length=1000)
+    room: str | None = Field(default=None, max_length=1000)
+    cabinet: str | None = Field(default=None, max_length=1000)
+    drawer: str | None = Field(default=None, max_length=1000)
+    bin: str | None = Field(default=None, max_length=1000)
 
 
 class RoomIn(BaseModel):
-    room: str
+    room: str = Field(max_length=100)
 
 
 class QtyIn(BaseModel):
-    qty: float
+    qty: float = Qty
 
 
 class CheckIn(BaseModel):
-    raw: str
+    raw: str = Field(max_length=5000)
     mouser_pn: str | None = None
 
 
 class OrganiseIn(BaseModel):
-    limit: int = 10
+    limit: int = Field(default=10, ge=0, le=1000)
     dry_run: bool = False
 
 
@@ -134,9 +191,9 @@ class PrintIn(BaseModel):
 
 
 class NewPartIn(BaseModel):
-    name: str
-    description: str | None = None
-    qty: int
+    name: str = Field(max_length=200)
+    description: str | None = Field(default=None, max_length=1000)
+    qty: int = Field(ge=0, le=MAX_QTY)
     location_id: int | None = None
     note: str | None = None
     category: int | None = None
@@ -148,7 +205,7 @@ class SupplyIn(BaseModel):
     model: str
     voltage: str
     current: str | None = None
-    qty: int
+    qty: int = Field(ge=0, le=MAX_QTY)
     location_id: int | None = None
     note: str | None = None
     kind: str | None = None
@@ -161,27 +218,32 @@ class SupplyIn(BaseModel):
 
 
 class OcrIn(BaseModel):
-    text: str
-    term: str | None = None  # a search the person typed, instead of what was read from the label
+    text: str = Field(max_length=50_000)
+    term: str | None = Field(default=None, max_length=200)  # a search the person typed, instead of what was read from the label
 
 
 class BuildIn(BaseModel):
-    name: str
-    lines: list[dict]
+    name: str = Field(max_length=200)
+    lines: list[dict] = Field(max_length=1000)
+
+
+class OrderItemIn(BaseModel):
+    part_id: int = Field(ge=1)
+    qty: float = Field(gt=0, le=MAX_QTY, allow_inf_nan=False)
 
 
 class OrderAddIn(BaseModel):
-    items: list[dict]  # [{part_id, qty}]
-    note: str | None = None
+    items: list[OrderItemIn] = Field(max_length=500)
+    note: str | None = Field(default=None, max_length=1000)
 
 
 class LineQtyIn(BaseModel):
-    qty: float
+    qty: float = Field(gt=0, le=MAX_QTY, allow_inf_nan=False)
 
 
 class PlaceIn(BaseModel):
-    path: str | None = None
-    note: str | None = None
+    path: str | None = Field(default=None, max_length=1000)
+    note: str | None = Field(default=None, max_length=2000)
 
 
 def unplaced_id() -> int | None:
@@ -198,9 +260,32 @@ def _where(s: dict) -> dict:
             "unplaced": loc == "Unplaced"}
 
 
+_csp_cache: dict[str, str] = {}
+
+
+def csp() -> str:
+    """Content-Security-Policy for the page: only our own scripts (and the page's own inline scripts, by hash, read from
+    index.html so an edit there cannot silently break it), no plugins, no framing. 'wasm-unsafe-eval' is for the QR reader and
+    the text reader (WebAssembly); styles allow inline because the page sets style attributes."""
+    if "v" not in _csp_cache:
+        page = (PUBLIC / "index.html").read_text(encoding="utf-8")
+        hashes = " ".join(f"'sha256-{base64.b64encode(hashlib.sha256(body.encode()).digest()).decode()}'"
+                          for body in re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", page, re.S | re.I) if body.strip())
+        _csp_cache["v"] = ("default-src 'self'; script-src 'self' 'wasm-unsafe-eval' " + hashes + "; style-src 'self' 'unsafe-inline'; "
+                           "img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self'; media-src 'self' blob:; "
+                           "worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
+    return _csp_cache["v"]
+
+
 @app.get("/")
 def index():
-    return FileResponse(PUBLIC / "index.html", headers={"Cache-Control": "no-store"})
+    return FileResponse(PUBLIC / "index.html", headers={"Cache-Control": "no-store", "Content-Security-Policy": csp()})
+
+
+@app.get("/sw.js")
+def service_worker():
+    """At the site root so it can control the whole app; never cached, so a new version is picked up at once."""
+    return FileResponse(PUBLIC / "sw.js", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 def _inventree_barcode(raw: str) -> dict | None:
@@ -248,10 +333,10 @@ def home():
 
 # ---------- builds: a BOM, and whether the parts on hand are enough ----------
 @app.post("/api/builds/parse", dependencies=[Depends(auth)])
-async def builds_parse(request: Request, filename: str = ""):
-    """Read an uploaded BOM (.xlsx or .csv, raw body) and match its lines to your parts. Nothing is saved."""
-    data = await request.body()
-    if not data or len(data) > 4_000_000:
+def builds_parse(data: bytes | None = Body(default=None, media_type="application/octet-stream"), filename: str = ""):
+    """Read an uploaded BOM (.xlsx or .csv, raw body) and match its lines to your parts. Nothing is saved.
+    A plain def, so FastAPI runs the slow parse in a worker thread and other requests keep being served."""
+    if not data or len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "the file is empty or too large")
     try:
         parsed = parse_bom(data, filename)
@@ -283,7 +368,7 @@ def builds_one(pk: int, n: int = 1):
 # ---------- the next DigiKey order ----------
 @app.post("/api/order/add", dependencies=[Depends(auth)])
 def order_add(body: OrderAddIn):
-    return add_items(inv(), dk(), body.items, body.note or "")
+    return add_items(inv(), dk(), [{"part_id": i.part_id, "qty": i.qty} for i in body.items], body.note or "")
 
 
 @app.get("/api/order", dependencies=[Depends(auth)])
@@ -337,7 +422,10 @@ def make_bin(body: PathIn):
     path = (body.path or "").strip() or place_path(body.room or "", body.cabinet or "", body.drawer or "", body.bin or "")
     if not path:
         raise HTTPException(422, "fill in at least the bin or box")
-    pk = ensure_path(inv(), path)
+    try:
+        pk = ensure_path(inv(), path)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
     return {"id": pk, "path": inv().get(f"stock/location/{pk}/")["pathstring"]}
 
 
@@ -364,10 +452,14 @@ def scan(body: ScanIn):
     if s.vendor == "mouser":
         pn = (body.mouser_pn or "").strip()
         if not MOUSER_PN.match(pn):  # the square code has no part number; it is in the long P/N barcode
-            return {"kind": "need_pn", "vendor": "mouser", "qty": s.qty, "manufacturer": s.manufacturer}
+            out = {"kind": "need_pn", "vendor": "mouser", "qty": s.qty, "manufacturer": s.manufacturer}
+            if pn:  # they typed something, and it is not one
+                out |= {"entered": pn, "message": f"\"{pn}\" is not a Mouser part number. It starts with digits and a dash, "
+                                                  "like 647-RL81C221MDN1KX: copy it from the long barcode on the bag."}
+            return out
         s.supplier_sku, s.mpn = pn, mpn_from_pn(pn)
-    r = ingest(inv(), s, body.location_id, body.qty, dk(), body.note, mouser=mouser())
-    return _bag_response(r, s.mpn, body.qty or s.qty)
+    r = ingest(inv(), s, body.location_id, body.qty or None, dk(), body.note, mouser=mouser())
+    return _bag_response(r, s.mpn, s.qty or body.qty)
 
 
 def _bag_response(r, mpn: str, qty) -> dict:
@@ -420,10 +512,9 @@ def ocr(body: OcrIn):
 
 
 @app.post("/api/part/{pk}/image", dependencies=[Depends(auth)])
-async def part_image(pk: int, request: Request):
+def part_image(pk: int, data: bytes | None = Body(default=None, media_type="image/jpeg")):
     """Replace the part photo. Body is the raw image (the page sends a downscaled JPEG)."""
-    data = await request.body()
-    if not data or len(data) > 4_000_000:
+    if not data or len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "photo is empty or too large")
     if not (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n"):
         raise HTTPException(415, "send a JPEG or PNG")
@@ -456,28 +547,32 @@ def categories():
 
 
 @app.get("/api/browse", dependencies=[Depends(auth)])
-def browse(category: int | None = None, q: str = "", sort: str = "", f: list[str] = Query(default=[]), wide: bool = False):
-    """Parts in a category (and below) with DigiKey-style filters. f is repeated as 'Spec name::value'."""
+def browse(category: int | None = None, q: str = Query(default="", max_length=200), sort: str = Query(default="", max_length=120),
+           f: list[str] = Query(default=[]), wide: bool = False, in_stock: bool = False):
+    """Parts in a category (and below) with DigiKey-style filters. f is repeated as 'Spec name::value'. in_stock=1 keeps only
+    parts you have, and the filter counts follow. sort=spec:Resistance (or -spec:...) sorts a spec by value with units."""
     selected: dict[str, list[str]] = {}
     for item in f:
         if "::" in item:
             n, v = item.split("::", 1)
             selected.setdefault(n, []).append(v)
-    return browse_parts(inv(), category, q.strip(), sort, selected, wide)
+    return browse_parts(inv(), category, q.strip(), sort, selected, wide, in_stock)
 
 
 @app.get("/api/peek/part/{pk}", dependencies=[Depends(auth)])
-def peek_part(pk: int):
-    """Everything a hover preview needs for one part, in one small response."""
+def peek_part(pk: int, response: Response):
+    """Everything a hover preview needs for one part, in one small response. Stock is read fresh each time (never cached:
+    only the spec names are kept for a few seconds); a template part counts its variants' stock."""
+    response.headers["Cache-Control"] = "no-store"
     i = inv()
     p = i.get(f"part/{pk}/")
     specs = list(param_index(i).get(pk, {}).items())
-    stock = i.list("stock/", part=pk, in_stock=True, location_detail=True, limit=20)
+    stock = i.list("stock/", part=pk, in_stock=True, include_variants=True, location_detail=True, limit=500)
     return {"id": pk, "name": p["name"], "description": p["description"], "image": p.get("image") or p.get("thumbnail"),
             "category": p.get("category_name"), "category_id": p.get("category"),
             "total": sum(s["quantity"] for s in stock), "link": p.get("link"),
             "specs": [{"name": n, "value": v} for n, v in specs[:12]], "more_specs": max(0, len(specs) - 12),
-            "where": [_where(s) for s in stock]}
+            "where": [_where(s) for s in stock[:20]]}
 
 
 @app.get("/api/peek/category/{pk}", dependencies=[Depends(auth)])
@@ -501,10 +596,23 @@ def organise_parts(body: OrganiseIn):
     return organise(inv(), dk(), min(max(body.limit, 1), 25), body.dry_run)
 
 
+FIND_LIMIT = 20
+
+
 @app.get("/api/find", dependencies=[Depends(auth)])
-def find(q: str):
+def find(response: Response, q: str = Query(max_length=200), meta: bool = False):
+    """Parts matching a search, at most FIND_LIMIT. The body stays a list; the header X-More-Results: 1 says more matched.
+    With meta=1 the body is {results, more, limit} instead."""
+    response.headers["Cache-Control"] = "no-store"  # stock numbers must never be served from a cache
     q = q.strip()
-    parts: dict[int, dict] = {p["pk"]: p for p in inv().list("part/", search=q, limit=20)}
+    hits, more = {}, False
+    for term in expand_query(q):  # '10k' also looks for '10 kohm', '100nF' for '0.1uF'
+        found = inv().list("part/", search=term, limit=FIND_LIMIT + 1)  # one extra tells us the cap cut something off
+        more = more or len(found) > FIND_LIMIT
+        for p in found[:FIND_LIMIT]:
+            hits.setdefault(p["pk"], p)
+    more = more or len(hits) > FIND_LIMIT
+    parts: dict[int, dict] = dict(list(hits.items())[:FIND_LIMIT])
     up = unplaced_id()
     if up:  # InvenTree can't search stock notes, so match our own notes on the (small) Unplaced set
         words = q.lower().split()
@@ -514,10 +622,14 @@ def find(q: str):
                 parts[s["part"]] = inv().get(f"part/{s['part']}/")
     out = []
     for pid, p in parts.items():
-        stock = inv().list("stock/", part=pid, in_stock=True, location_detail=True)
+        stock = inv().list("stock/", part=pid, in_stock=True, include_variants=True, location_detail=True)  # a template counts its variants
         out.append({"id": pid, "name": p["name"], "description": p["description"], "thumbnail": p.get("thumbnail"),
                     "category": p.get("category_name"), "category_id": p.get("category"),
                     "total": sum(s["quantity"] for s in stock), "where": [_where(s) for s in stock]})
+    if meta:
+        return {"results": out, "more": more, "limit": FIND_LIMIT}
+    if more:
+        response.headers["X-More-Results"] = "1"
     return out
 
 
@@ -527,7 +639,10 @@ def place(pk: int, body: PlaceIn):
     item = inv().get(f"stock/{pk}/")
     notes = item.get("notes") or ""
     if body.path and body.path.strip():
-        loc = ensure_path(inv(), body.path)
+        try:
+            loc = ensure_path(inv(), body.path)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
         inv().post("stock/transfer/", items=[{"pk": pk, "quantity": item["quantity"]}], location=loc,
                    notes="Moved with scanner")
         if body.note is None:  # a real bin replaces the 'where is it' note
@@ -623,7 +738,8 @@ def print_labels(body: PrintIn):
     try:
         return run_print(inv(), body.model, body.ids, plan)
     except RuntimeError as e:
-        raise HTTPException(502, str(e))
+        log.warning("print failed: %s", e)  # the detail (InvenTree's answer) stays in the log, not on the phone
+        raise HTTPException(502, "The label could not be printed. Check that InvenTree and the printer are reachable, then try again.")
 
 
 @app.get("/labels", response_class=HTMLResponse, dependencies=[Depends(auth)])

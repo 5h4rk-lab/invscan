@@ -10,6 +10,9 @@ from pathlib import Path
 
 import requests
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from invscan.printing import pick_equipment  # one rule for "which category is Equipment", shared with the app
+
 URL = os.environ["INVENTREE_URL"].rstrip("/")
 HEAD = {"Authorization": f"Token {os.environ['INVENTREE_TOKEN']}"}
 # where the app lives: a cabinet label's QR is a link to it, so a phone camera opens "what is in here". Changing it later
@@ -61,8 +64,13 @@ def mark_block(owner_expr: str | None) -> str:
 def equipment_filter(prefix: str) -> str:
     """InvenTree template filter limiting a tape design to the Equipment category ('' if there is none: the app still checks)."""
     r = requests.get(f"{URL}/api/part/category/?search=Equipment&limit=50", headers=HEAD, timeout=30).json()
-    pk = next((c["pk"] for c in r.get("results", r) if c["name"].strip().lower() == "equipment"), None)
-    return f"{prefix}category={pk}" if pk else ""
+    pk = pick_equipment(r.get("results", r) if isinstance(r, dict) else r)
+    if pk is None:
+        print("WARNING: no single top-level 'Equipment' category found, so this tape design has no category filter in "
+              "InvenTree (the app still refuses tape for other parts, but InvenTree's own Print button would not). "
+              "Create or fix the category and run this script again.", file=sys.stderr)
+        return ""
+    return f"{prefix}category={pk}"
 
 
 def main() -> int:
